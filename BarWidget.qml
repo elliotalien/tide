@@ -544,7 +544,8 @@ BarWidget {
   readonly property string lyricsTrackKey: root.artist + "\n" + root.title
 
   property string lyricsRequestKey: ""
-  property bool lyricsIgnoreNextExit: false
+  property int lyricsGeneration: 0
+  property int lyricsFetchGeneration: 0
   property string lyricsStatus: ""
   property string lookupStage: ""
   property var searchCandidates: []
@@ -577,17 +578,18 @@ BarWidget {
   }
 
   function beginLyricsCurl(url) {
+    root.lyricsGeneration++
     if (lyricsProcess.running) {
-      root.lyricsIgnoreNextExit = true
       lyricsProcess.running = false
     }
     lyricsProcess.command = [
       "curl", "-fsSL", "--max-time", "8", "--proto", "=https",
-      "--max-filesize", "2097152",
+      "--max-redirs", "3", "--max-filesize", "2097152",
       "-A", "Tide-lyrics/1.0 (Omarchy shell bar widget)",
       "--retry", "2", "--retry-delay", "1", "--retry-max-time", "12",
       url
     ]
+    root.lyricsFetchGeneration = root.lyricsGeneration
     lyricsProcess.running = true
   }
 
@@ -725,8 +727,8 @@ BarWidget {
       loadLyrics(false)
     } else {
       noLyricsAutoClose.stop()
+      root.lyricsGeneration++
       if (lyricsProcess.running) {
-        root.lyricsIgnoreNextExit = true
         lyricsProcess.running = false
       }
     }
@@ -782,10 +784,7 @@ BarWidget {
   Connections {
     target: lyricsProcess
     function onExited(exitCode) {
-      if (root.lyricsIgnoreNextExit) {
-        root.lyricsIgnoreNextExit = false
-        return
-      }
+      if (root.lyricsFetchGeneration !== root.lyricsGeneration) return
       if (!root.lyricsOpen || root.lyricsRequestKey !== root.lyricsTrackKey) return
 
       var payload = null
@@ -2335,7 +2334,7 @@ BarWidget {
                 if (!player) return "Active Player"
                 var t = player.trackTitle || (player.metadata && player.metadata["xesam:title"]) || ""
                 var a = player.trackArtist || (player.metadata && player.metadata["xesam:artist"]) || ""
-                if (t) return MediaModel.cleanTitle(t, a, MediaModel.sourceName(activePlayer))
+                if (t) return MediaModel.cleanTitle(t, a, MediaModel.sourceName(player))
                 return MediaModel.sanitizeText(player.identity || "Active Player")
               }
               property bool hovered: false

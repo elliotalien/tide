@@ -11,7 +11,7 @@
 
 </div>
 
-Tide lives in your bar as a small, living waveform: it breathes with the music, opens into a full player when you click it, and expands a synced-lyrics strip beside the capsule on demand. It talks to any MPRIS player and reads real PipeWire peak levels, so the animation follows what you actually hear rather than a fixed loop.
+Tide lives in your bar as a small, living waveform: it reacts to real audio and volume in real time, opens into a full player when you click it, and expands a synced-lyrics strip beside the capsule on demand. It works generically with any MPRIS media player as well as non-MPRIS PipeWire audio and video apps — with zero hardcoded app lists.
 
 <div align="center">
   <img src="preview.webp" alt="Tide player popup open over the Omarchy desktop, with the bar capsule showing the current track" width="860">
@@ -21,12 +21,12 @@ Tide lives in your bar as a small, living waveform: it breathes with the music, 
 
 | | |
 |---|---|
-| 🌊 **Five visualizer modes** | `wave`, `bars`, `dots`, `particles` and `pulse`, all driven by the active player's live audio level. |
-| 🎛 **Floating player** | Album-art backdrop, seekable waveform, transport controls, per-app volume vial and a source switcher that hands playback over when you change players. |
+| 🌊 **Five visualizer modes** | `wave`, `bars`, `dots`, `particles` and `pulse`, driven by a live 8-band PipeWire FFT spectrum and scaled by real system + per-app volume. |
+| 🎛 **Floating player** | Album-art backdrop, seekable waveform, transport controls, per-app volume vial and an icon-tile source switcher for every active MPRIS and PipeWire app. |
 | 🎤 **Built-in synced lyrics** | Collapsible bar strip fetching from LRCLIB only when you open it: duration-ranked matching, per-word highlighting, multi-timestamp LRC support, automatic fold-away when no lyrics exist. |
 | 💾 **Persistent settings** | Visualizer mode and text visibility are stored per widget in `~/.config/omarchy/shell.json` and survive restarts. |
 | 🔌 **Scriptable** | Every action is reachable over `omarchy-shell` IPC — transport, volume, source switching, visualizer mode, and lyrics toggle. |
-| 🩹 **Honest audio levels** | When a stream exposes no usable channel map (Spotify), the meter falls back to the default sink monitor instead of freezing at zero — and stays off on Bluetooth to avoid A2DP→HFP profile switching. |
+| 🩹 **Honest audio levels** | Captures real 16 kHz PCM via `pw-record --raw` when playing on wired/speaker outputs, settles completely flat on silence or mute, and falls back to `PwNodePeakMonitor` on Bluetooth to avoid A2DP→HFP profile switching. |
 
 ## 🚀 Install
 
@@ -55,9 +55,10 @@ Omarchy automatically removes Tide from the bar and restores the stock `omarchy.
 | Dependency | Needed for |
 |---|---|
 | **Omarchy** with Quickshell 0.3.x | The shell plugin API Tide is built against |
-| **PipeWire** | Per-app volume and the audio-level meter |
+| **PipeWire** (`pw-record`, `pw-dump`) | Per-app volume, stream detection, and live FFT audio visualization |
+| **Hyprland** (`hyprctl`) | Targeted background media keys (`XF86AudioPlay`/`Next`/`Prev`) for non-MPRIS apps |
 | `curl` | Fetching cover art and on-demand LRCLIB lyrics |
-| `python3` | Local cover-art validation and the `pw-record` peak fallback |
+| `python3` | Real-time FFT audio analysis, local cover-art validation, and window lookup |
 | Network access to `lrclib.net` | Synced lyrics (only contacted after you click the lyrics button or toggle lyrics via IPC) |
 
 ## 🎛 Usage
@@ -69,7 +70,7 @@ Omarchy automatically removes Tide from the bar and restores the stock `omarchy.
 | **Middle click** | Play / pause |
 | **Scroll** | Previous / next track |
 
-The popup carries artwork, a click-to-seek waveform, transport controls, a hover volume vial and one tile per detected source. Clicking the mic button expands the built-in synced-lyrics strip beside the bar capsule.
+The popup carries artwork, a click-to-seek waveform, transport controls, a hover volume vial and one icon tile per detected app. On any source tile: **left-click** switches to it, **middle-click** plays/pauses it, **right-click** mutes/unmutes it, and **scroll** adjusts its volume. Clicking the mic button expands the built-in synced-lyrics strip beside the bar capsule.
 
 ### Terminal
 
@@ -97,4 +98,4 @@ io.github.elliotalien.tide/
 
 [MIT](LICENSE) — the original copyright notices are retained.
 
-Spotify controls use the running player's standard MPRIS interface; no subscription features are involved.
+Playback controls use each player's standard MPRIS interface (or targeted Hyprland media keys for non-MPRIS apps).

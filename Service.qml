@@ -1211,6 +1211,7 @@ Item {
   function refreshSourcePlayers() {
     displaySourcePlayers = orderedSourcePlayers().slice()
     var streams = []
+    var streamRanks = []
     var seen = {}
     var activeId = shownStreamNode ? Number(shownStreamNode.id) : -1
     var raw = unmatchedPlaybackStreams || []
@@ -1219,6 +1220,10 @@ Item {
       if (!n) continue
       var info = MediaModel.streamDisplayInfo(n)
       if (!info) continue
+      var p = MediaModel.nodeProps(n)
+      var isCorked = p["pulse.corked"] === "true" || p["pulse.corked"] === true
+      var isMuted = Boolean(n.audio && n.audio.muted)
+      var rank = Number(n.id) === activeId ? 3 : ((!isCorked && !isMuted) ? 2 : (!isCorked ? 1 : 0))
       var canonical = String(info.sourceName || info.identity || "").toLowerCase().replace(/[^a-z0-9]+/g, "")
       if (!canonical) canonical = "pw" + Number(n.id)
       var entry = {
@@ -1232,12 +1237,16 @@ Item {
         desktopEntry: info.desktopEntry
       }
       if (seen[canonical] !== undefined) {
-        // Prefer the active stream node if the same app has multiple streams.
-        if (Number(n.id) === activeId) streams[seen[canonical]] = entry
+        var idx = seen[canonical]
+        if (rank > streamRanks[idx]) {
+          streams[idx] = entry
+          streamRanks[idx] = rank
+        }
         continue
       }
       seen[canonical] = streams.length
       streams.push(entry)
+      streamRanks.push(rank)
     }
     displayStreamSources = streams
   }
@@ -1295,9 +1304,9 @@ Item {
         sinkVolume: root.sinkVolume,
         sinkMuted: root.sinkMuted,
         effectiveVolume: root.effectiveVolume,
-        canGoNext: false,
-        canGoPrevious: false,
-        canTogglePlaying: false,
+        canGoNext: root.activePlayerStream !== null,
+        canGoPrevious: root.activePlayerStream !== null,
+        canTogglePlaying: root.activePlayerStream !== null,
         position: -1,
         length: -1,
         mprisPlaying: false
@@ -1309,7 +1318,7 @@ Item {
     var playingViaStream = isPlayerActive(p)
     var t = p ? (p.trackTitle || (p.metadata && p.metadata["xesam:title"]) || "") : ""
     var a = p ? (p.trackArtist || (p.metadata && p.metadata["xesam:artist"]) || "") : ""
-    var cleanedTitle = MediaModel.cleanTitle(t, a)
+    var cleanedTitle = MediaModel.cleanTitle(t, a, p ? MediaModel.sourceName(p) : "")
     var finalTitle = cleanedTitle || (p ? MediaModel.sanitizeText(p.identity || p.desktopEntry || "Media Playing") : "")
     var finalArtist = p ? MediaModel.cleanArtist(a, t, p) : ""
     var finalAlbum = p ? (p.trackAlbum ? MediaModel.cleanAlbum(p.trackAlbum) : (p.metadata && p.metadata["xesam:album"] ? MediaModel.cleanAlbum(p.metadata["xesam:album"]) : "")) : ""
