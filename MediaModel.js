@@ -279,7 +279,7 @@ function matchingActiveStreams(player, playbackStreams) {
 }
 
 function streamMatchesAnyPlayer(sNode, players) {
-  if (!sNode || !Array.isArray(players)) return false
+  if (!sNode || !players || !players.length) return false
   for (var i = 0; i < players.length; i++) {
     var p = players[i]
     if (!p || isProxyPlayer(p)) continue
@@ -290,7 +290,7 @@ function streamMatchesAnyPlayer(sNode, players) {
 
 // PipeWire playback streams that do not belong to any live MPRIS player.
 function unmatchedPlaybackStreams(playbackStreams, players) {
-  var streams = Array.isArray(playbackStreams) ? playbackStreams : []
+  var streams = (playbackStreams && playbackStreams.length) ? playbackStreams : []
   var out = []
   for (var i = 0; i < streams.length; i++) {
     var sNode = streams[i]
