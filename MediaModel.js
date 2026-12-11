@@ -101,7 +101,7 @@ function isPlaybackStream(node) {
     p["application.process.binary"] || "",
     node.name || ""
   ].join(" ")).toLowerCase()
-  if ((appInfo.indexOf("discord") !== -1 || appInfo.indexOf("webrtc voiceengine") !== -1)
+  if (appInfo.indexOf("webrtc") !== -1
       && role !== "music" && mediaName.indexOf("music") === -1) {
     return false
   }
@@ -154,22 +154,9 @@ function rawStreamLabel(node) {
     || ""
 }
 
-// Known browser & application families for cross-matching MPRIS & Pipewire
-var APP_FAMILY_MAP = {
-  "firefox": ["firefox", "zen", "zen-bin", "librewolf", "floorp", "waterfox", "tor-browser", "gecko"],
-  "zen": ["zen", "zen-bin", "firefox", "gecko"],
-  "librewolf": ["librewolf", "firefox", "gecko"],
-  "chromium": ["chromium", "chrome", "google-chrome", "google-chrome-stable", "brave", "brave-browser", "edge", "microsoft-edge", "opera", "vivaldi", "electron"],
-  "chrome": ["chrome", "google-chrome", "google-chrome-stable", "chromium"],
-  "brave": ["brave", "brave-browser", "chromium"],
-  "spotify": ["spotify", "spotify-launcher", "spotify-client"],
-  "mpv": ["mpv", "mpv-mpris", "celluloid"],
-  "vlc": ["vlc"]
-}
-
 function normalizeAppName(name) {
-  // Bounds areAppsInSameFamily's inputs (MPRIS identity/desktopEntry/dbusName and
-  // PipeWire application.name/etc.) before the regex chain below runs.
+  // Bounds inputs (MPRIS identity/desktopEntry/dbusName and PipeWire
+  // application.name/binary/etc.) before the regex chain below runs.
   var s = capText(String(name || "")).toLowerCase()
   s = s.replace(/^org\.mpris\.mediaplayer2\./, "")
   s = s.replace(/[\._]instance.*$/, "")
@@ -180,17 +167,19 @@ function normalizeAppName(name) {
 function areAppsInSameFamily(nameA, nameB) {
   var a = normalizeAppName(nameA)
   var b = normalizeAppName(nameB)
-  if (!a || !b) return false
-  if (a === b || a.indexOf(b) !== -1 || b.indexOf(a) !== -1) return true
+  if (a.length < 2 || b.length < 2) return false
+  return a === b || a.indexOf(b) !== -1 || b.indexOf(a) !== -1
+}
 
-  for (var family in APP_FAMILY_MAP) {
-    var members = APP_FAMILY_MAP[family]
-    var aInFamily = members.some(function(m) { return a.indexOf(normalizeAppName(m)) !== -1 })
-    var bInFamily = members.some(function(m) { return b.indexOf(normalizeAppName(m)) !== -1 })
-    if (aInFamily && bInFamily) return true
-  }
+function extractInstancePid(dbusName) {
+  var m = String(dbusName || "").match(/(?:^|[._])instance(\d+)$/i)
+  return m ? m[1] : ""
+}
 
-  return false
+function lastDotSegment(value) {
+  var s = String(value || "").trim()
+  var idx = s.lastIndexOf(".")
+  return idx !== -1 ? s.slice(idx + 1) : s
 }
 
 function playerAppLabel(player) {
@@ -201,48 +190,76 @@ function playerAppLabel(player) {
   return player.desktopEntry || player.identity || dbus
 }
 
+function playerMatchKeys(player) {
+  if (!player) return []
+  var raw = [
+    player.desktopEntry,
+    lastDotSegment(player.desktopEntry),
+    player.identity,
+    playerAppLabel(player),
+    player.dbusName
+  ]
+  var out = []
+  for (var i = 0; i < raw.length; i++) {
+    var k = normalizeAppName(raw[i])
+    if (k.length >= 2 && out.indexOf(k) === -1) out.push(k)
+  }
+  return out
+}
+
+function streamMatchKeys(sNode) {
+  if (!sNode) return []
+  var p = nodeProps(sNode)
+  var raw = [
+    p["application.name"],
+    p["application.icon_name"],
+    lastDotSegment(p["application.icon_name"]),
+    p["application.process.binary"],
+    p["node.name"],
+    sNode.description,
+    sNode.name
+  ]
+  var out = []
+  for (var i = 0; i < raw.length; i++) {
+    var k = streamLabelKey(raw[i])
+    if (k.length >= 2 && out.indexOf(k) === -1) out.push(k)
+  }
+  return out
+}
+
 function playerHasPlaybackStream(player, playbackStreams) {
   if (!player) return false
-  var pLabel = playerAppLabel(player)
-  var pKey = streamLabelKey(pLabel)
-  var pDbus = String(player.dbusName || "")
-
-  var streams = Array.isArray(playbackStreams) ? playbackStreams : []
+  var streams = (playbackStreams && playbackStreams.length) ? playbackStreams : []
   for (var i = 0; i < streams.length; i++) {
-    var sNode = streams[i]
-    if (!sNode) continue
-    var sLabel = rawStreamLabel(sNode)
-    var sKey = streamLabelKey(sLabel)
-    if (!sKey) continue
-
-    if (pKey && (sKey === pKey || sKey.indexOf(pKey) !== -1 || pKey.indexOf(sKey) !== -1)) return true
-    if (areAppsInSameFamily(pLabel, sLabel) || areAppsInSameFamily(pDbus, sLabel)) return true
-
-    var p = nodeProps(sNode)
-    var binary = String(p["application.process.binary"] || "")
-    if (binary && (areAppsInSameFamily(pLabel, binary) || areAppsInSameFamily(pDbus, binary))) return true
+    if (streamMatchesPlayer(player, streams[i])) return true
   }
-
   return false
 }
 
-// Resolves the single PipeWire stream node that corresponds to a player, for volume
-// control. Reuses the same label/family matching heuristics as playerHasPlaybackStream,
-// preferring an actively unmuted/uncorked match over a corked/muted one.
+// Resolves whether a PipeWire stream node corresponds to an MPRIS player
+// generically via PID matching (for .instance<PID> bus names) or normalized
+// desktop-entry / identity / binary / application-name matching.
 function streamMatchesPlayer(player, sNode) {
   if (!player || !sNode) return false
-  var pLabel = playerAppLabel(player)
-  var pKey = streamLabelKey(pLabel)
-  var pDbus = String(player.dbusName || "")
-  var sLabel = rawStreamLabel(sNode)
-  var sKey = streamLabelKey(sLabel)
   var p = nodeProps(sNode)
-  var binary = String(p["application.process.binary"] || "")
 
-  return (pKey && sKey && (sKey === pKey || sKey.indexOf(pKey) !== -1 || pKey.indexOf(sKey) !== -1))
-    || areAppsInSameFamily(pLabel, sLabel)
-    || areAppsInSameFamily(pDbus, sLabel)
-    || (binary && (areAppsInSameFamily(pLabel, binary) || areAppsInSameFamily(pDbus, binary)))
+  var playerPid = extractInstancePid(player.dbusName)
+  var streamPid = String(p["application.process.id"] || "").trim()
+  if (playerPid && streamPid && playerPid === streamPid) return true
+
+  var pKeys = playerMatchKeys(player)
+  var sKeys = streamMatchKeys(sNode)
+  for (var i = 0; i < pKeys.length; i++) {
+    var pk = pKeys[i]
+    for (var j = 0; j < sKeys.length; j++) {
+      var sk = sKeys[j]
+      if (pk === sk) return true
+      if (pk.length >= 3 && sk.length >= 3 && (sk.indexOf(pk) !== -1 || pk.indexOf(sk) !== -1)) {
+        return true
+      }
+    }
+  }
+  return false
 }
 
 function findPlayerStream(player, playbackStreams) {
@@ -471,42 +488,36 @@ function sanitizeText(raw) {
   return text.trim()
 }
 
-// Cleans up common ugly tags from media titles (e.g. YouTube, Animepahe, movie/music titles)
-function cleanTitle(rawTitle, rawArtist) {
+// Cleans up generic media filename/codec/bracket clutter from titles without hardcoding apps.
+function cleanTitle(rawTitle, rawArtist, appName) {
   var title = sanitizeText(rawTitle)
   var artist = sanitizeText(rawArtist)
   if (!title) return ""
 
-  // 1. Remove browser suffixes
-  title = title.replace(/\s*[-—|•]\s*(?:Zen Browser|Mozilla Firefox|Firefox|Google Chrome|Chromium|Brave|Microsoft Edge|Vivaldi|Opera)$/i, "")
+  // 1. Dynamically strip trailing " - <appName>" when the caller provides the app's own name
+  var app = sanitizeText(appName)
+  if (app) {
+    title = title.replace(new RegExp("\\s*[-—|•]\\s*" + escapeRegExp(app) + "$", "i"), "")
+  }
 
-  // 2. Remove site branding suffixes
-  title = title.replace(/\s*(?:[-—|•]|on|::|\|)\s*(?:YouTube|Twitch|SoundCloud|Spotify|Netflix|Crunchyroll|Coursera|Bandcamp|Vimeo|Reddit|Bilibili|Animepahe|HiAnime|AniWave|Gogoanime|FMovies|Dulo TV|Dulo)(?:\.[a-z]{2,4})?$/i, "")
-  title = title.replace(/\s*[-—|•]\s*Watch on [A-Za-z0-9 ]+$/i, "")
-  title = title.replace(/\s*::\s*.*$/i, "")
-
-  // 3. Remove streaming filler phrases
-  title = title.replace(/\s*(?:Full Movie|Full Show|Full HD|HD Free|Online Free HD|Online Free|Watch Free Online|Watch Online Free|Watch Online|Free Online|Online HD|Free HD|HD Online|Free Stream|Streaming Online)\s*/gi, " ")
-  title = title.replace(/^Watch\s+/i, "")
-
-  // 4. Remove anime release group tags and video quality brackets
+  // 2. Remove release group tags, CRC32 hashes, and generic video/audio quality brackets
   title = title.replace(/^\[[^\]]+\]\s*/g, "")
-  title = title.replace(/\s*\[[0-9a-fA-F]{8}\]/g, "") // CRC32 hashes
+  title = title.replace(/\s*\[[0-9a-fA-F]{8}\]/g, "")
   title = title.replace(/\s*\[(?:1080p|720p|480p|2160p|4k|aac|hevc|x264|x265|dvd|bd|bluray|vostfr|sub)\]/gi, "")
   title = title.replace(/\s*\((?:1080p|720p|480p|2160p|4k|aac|hevc|x264|x265|dvd|bd|bluray|vostfr|sub)\)/gi, "")
 
-  // 5. Remove file extensions
+  // 3. Remove common media file extensions
   title = title.replace(/\.(mkv|mp4|avi|webm|mp3|flac|wav|m4a|ogg|opus)$/i, "")
 
-  // 6. Strip duplicate artist prefix if present
+  // 4. Strip duplicate artist prefix if present
   if (artist && title.toLowerCase().indexOf(artist.toLowerCase() + " - ") === 0) {
     title = title.substring(artist.length + 3).trim()
   }
 
-  // 7. Clean up multiple consecutive spaces
+  // 5. Clean up multiple consecutive spaces
   title = title.replace(/\s{2,}/g, " ").trim()
 
-  // 8. If title had "Artist - Title", split it unless right side is episode/season
+  // 6. If title had "Artist - Title", split it unless right side is episode/season
   if (!artist && title.indexOf(" - ") !== -1) {
     var parts = title.split(" - ")
     if (parts.length === 2) {
@@ -534,8 +545,10 @@ function cleanArtist(rawArtist, rawTitle, player) {
 
   // If artist is missing, check if title had "Artist - Title"
   var title = sanitizeText(rawTitle)
-  title = title.replace(/\s*[-—|•]\s*(?:Zen Browser|Mozilla Firefox|Firefox|Google Chrome|Chromium|Brave|YouTube|Twitch|SoundCloud|Spotify|Netflix|Crunchyroll|Coursera|Bandcamp|Vimeo|Reddit|Bilibili)$/i, "")
-  title = title.replace(/\s*[-—|•]\s*Watch on [A-Za-z0-9 ]+$/i, "")
+  var src = sourceName(player)
+  if (src) {
+    title = title.replace(new RegExp("\\s*[-—|•]\\s*" + escapeRegExp(src) + "$", "i"), "")
+  }
 
   if (title.indexOf(" - ") !== -1) {
     var parts = title.split(" - ")
@@ -549,8 +562,7 @@ function cleanArtist(rawArtist, rawTitle, player) {
     }
   }
 
-  // Fallback to detected platform name
-  var src = sourceName(player)
+  // Fallback to the player's own source name
   if (src && src !== "Player" && src !== "Media" && src !== "Unknown") return sanitizeText(src)
 
   return ""
@@ -566,44 +578,6 @@ function cleanAlbum(rawAlbum) {
 
 var MAX_URL_LENGTH = 2048
 var MAX_DATA_IMAGE_LENGTH = 256 * 1024 // 256 KB max for inline data URIs
-
-// Whitelist of trusted media artwork CDN domains
-var ALLOWED_HTTPS_CDN_DOMAINS = [
-  // YouTube
-  "i.ytimg.com",
-  "img.youtube.com",
-  // Spotify
-  "i.scdn.co",
-  "image-cdn-ak.spotifycdn.com",
-  "image-cdn-fa.spotifycdn.com",
-  "mosaic.scdn.co",
-  "lineup-images.scdn.co",
-  // Apple Music / iTunes
-  "is1-ssl.mzstatic.com",
-  "is2-ssl.mzstatic.com",
-  "is3-ssl.mzstatic.com",
-  "is4-ssl.mzstatic.com",
-  "is5-ssl.mzstatic.com",
-  "is-ssl.mzstatic.com",
-  // SoundCloud
-  "i1.sndcdn.com",
-  "a1.sndcdn.com",
-  // Bandcamp
-  "f4.bcbits.com",
-  // Last.fm
-  "lastfm.freetls.fastly.net",
-  // Deezer
-  "e-cdns-images.dzcdn.net",
-  "cdns-images.dzcdn.net",
-  // Tidal
-  "resources.tidal.com",
-  // Amazon Music
-  "m.media-amazon.com",
-  "images-na.ssl-images-amazon.com",
-  // Genius
-  "images.genius.com",
-  "images.rapgenius.com"
-]
 
 function isAllowedLocalPath(path) {
   if (!path || typeof path !== "string") return false
@@ -684,15 +658,16 @@ function isAllowedHttpsUrl(urlString) {
     if (port !== "443") return false
   }
 
-  // Reject IP literals and local hostnames to prevent SSRF
+  // Reject IP literals, private/local hostnames, and malformed hosts to prevent SSRF
+  if (!host || host.indexOf(".") === -1 || !/^[a-z0-9.-]+$/.test(host)) return false
+  if (host.charAt(0) === "." || host.charAt(host.length - 1) === "." || host.indexOf("..") !== -1) return false
   if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host)) return false
   if (host.indexOf("[") !== -1 || host.indexOf("]") !== -1) return false
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".lan")) return false
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")
+      || host.endsWith(".internal") || host.endsWith(".lan")
+      || host.endsWith(".home") || host.endsWith(".arpa")) return false
 
-  // Must match trusted CDN domain whitelist
-  return ALLOWED_HTTPS_CDN_DOMAINS.some(function(domain) {
-    return host === domain || host.endsWith("." + domain)
-  })
+  return true
 }
 
 function isRasterDataUri(rawUrl) {
@@ -766,7 +741,7 @@ function sanitizeArtUrl(rawUrl) {
   return ""
 }
 
-// Robust artwork extraction with YouTube thumbnail fallback and scheme/destination validation
+// Generic artwork extraction with scheme/host/raster validation (no hardcoded apps)
 function extractArtUrl(player) {
   if (!player) return ""
 
@@ -787,78 +762,15 @@ function extractArtUrl(player) {
     if (candidate) return candidate
   }
 
-  var url = capText(meta["xesam:url"] || player.url, MAX_URL_LENGTH)
-  if (url) {
-    var ytMatch = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([a-zA-Z0-9_-]{11})/)
-    if (ytMatch && ytMatch[1]) {
-      return sanitizeArtUrl("https://i.ytimg.com/vi/" + ytMatch[1] + "/hqdefault.jpg")
-    }
-  }
-
   return ""
 }
 
-// Identifies the exact playing website / streaming service or native desktop app
+// Resolves the player's own display name generically from MPRIS/PipeWire metadata.
 function detectPlatform(player) {
   if (!player) return { name: "Media", icon: "󰝚" }
 
-  var meta = (player && player.metadata) ? player.metadata : {}
-  var url = capText(meta["xesam:url"] || player.url, MAX_URL_LENGTH).toLowerCase()
-  var rawTitle = capText(player.trackTitle || meta["xesam:title"]).toLowerCase()
-  var artUrl = capText(player.trackArtUrl || meta["mpris:artUrl"] || meta["xesam:artUrl"], MAX_URL_LENGTH).toLowerCase()
-  var id = capText(player.identity || player.desktopEntry || player.dbusName || player.appName).toLowerCase()
-
-  // 1. Spotify
-  if (id.indexOf("spotify") !== -1 || url.indexOf("spotify.com") !== -1) {
-    return { name: "Spotify", icon: "󰓇" }
-  }
-
-  // 2. YouTube
-  if (url.indexOf("youtube.com") !== -1 || url.indexOf("youtu.be") !== -1 || artUrl.indexOf("ytimg.com") !== -1 || rawTitle.indexOf("youtube") !== -1) {
-    return { name: "YouTube", icon: "󰗃" }
-  }
-
-  // 3. Twitch
-  if (url.indexOf("twitch.tv") !== -1 || rawTitle.indexOf("twitch") !== -1) {
-    return { name: "Twitch", icon: "󰕧" }
-  }
-
-  // 4. SoundCloud & Bandcamp
-  if (url.indexOf("soundcloud.com") !== -1 || rawTitle.indexOf("soundcloud") !== -1) {
-    return { name: "SoundCloud", icon: "󰝚" }
-  }
-  if (url.indexOf("bandcamp.com") !== -1 || rawTitle.indexOf("bandcamp") !== -1) {
-    return { name: "Bandcamp", icon: "󰝚" }
-  }
-
-  // 5. Anime streaming sites (Animepahe, HiAnime, 9anime, Gogoanime)
-  if (rawTitle.indexOf("animepahe") !== -1 || url.indexOf("animepahe") !== -1) return { name: "Animepahe", icon: "󰚩" }
-  if (rawTitle.indexOf("hianime") !== -1 || url.indexOf("hianime") !== -1) return { name: "HiAnime", icon: "󰚩" }
-  if (rawTitle.indexOf("9anime") !== -1 || rawTitle.indexOf("aniwave") !== -1) return { name: "AniWave", icon: "󰚩" }
-  if (rawTitle.indexOf("gogoanime") !== -1 || rawTitle.indexOf("anitaku") !== -1) return { name: "Gogoanime", icon: "󰚩" }
-
-  // 6. Movie streaming sites (FMovies, Dulo TV, Netflix, Crunchyroll)
-  if (rawTitle.indexOf("fmovies") !== -1 || url.indexOf("fmovies") !== -1) return { name: "FMovies", icon: "󰐹" }
-  if (rawTitle.indexOf("dulo.gd") !== -1 || rawTitle.indexOf("dulo tv") !== -1 || url.indexOf("dulo.gd") !== -1 || url.indexOf("dulotv") !== -1) return { name: "Dulo TV", icon: "󰐹" }
-  if (url.indexOf("crunchyroll.com") !== -1 || rawTitle.indexOf("crunchyroll") !== -1) return { name: "Crunchyroll", icon: "󰚩" }
-  if (url.indexOf("netflix.com") !== -1 || rawTitle.indexOf("netflix") !== -1) return { name: "Netflix", icon: "󰝆" }
-
-  // 7. Dedicated desktop media players
-  if (id.indexOf("mpv") !== -1) return { name: "MPV", icon: "󰐹" }
-  if (id.indexOf("vlc") !== -1) return { name: "VLC", icon: "󰕼" }
-  if (id.indexOf("cliamp") !== -1) return { name: "cliamp", icon: "󰎆" }
-  if (id.indexOf("stremio") !== -1) return { name: "Stremio", icon: "󰐹" }
-  if (id.indexOf("celluloid") !== -1) return { name: "Celluloid", icon: "󰐹" }
-
-  // 8. Fallback to browser application name
-  if (id.indexOf("zen") !== -1) return { name: "Zen Browser", icon: "󰈹" }
-  if (id.indexOf("firefox") !== -1) return { name: "Firefox", icon: "󰈹" }
-  if (id.indexOf("brave") !== -1) return { name: "Brave", icon: "󰊯" }
-  if (id.indexOf("chrome") !== -1 || id.indexOf("chromium") !== -1) return { name: "Chrome", icon: "󰊯" }
-  if (id.indexOf("edge") !== -1) return { name: "Edge", icon: "󰊯" }
-
-  var fallbackName = (player && (player.identity || player.desktopEntry)) || "Media"
-  return { name: sanitizeText(fallbackName), icon: "󰝚" }
+  var rawName = player.identity || lastDotSegment(player.desktopEntry) || playerAppLabel(player) || player.appName || "Media"
+  return { name: sanitizeText(rawName) || "Media", icon: "󰝚" }
 }
 
 function sourceName(player) {
@@ -869,27 +781,8 @@ function sourceIcon(player) {
   return detectPlatform(player).icon
 }
 
-// Brand colour for a source's glyph so each tile reads like the real app
-// instead of one flat theme colour. Only entries we are confident about are
-// listed; everything else returns "" and callers fall back to the theme
-// foreground/accent so nothing renders in a wrong-by-guess colour.
-var SOURCE_BRAND_COLORS = {
-  "Spotify": "#1DB954",
-  "YouTube": "#FF0000",
-  "Twitch": "#9146FF",
-  "SoundCloud": "#FF5500",
-  "Bandcamp": "#629AA9",
-  "Netflix": "#E50914",
-  "Crunchyroll": "#F47521",
-  "Firefox": "#FF7139",
-  "Brave": "#FB542B",
-  "Chrome": "#4285F4",
-  "Edge": "#0078D4",
-  "VLC": "#FF8800"
-}
-
 function sourceColor(player) {
-  return SOURCE_BRAND_COLORS[detectPlatform(player).name] || ""
+  return ""
 }
 
 function labelFor(player) {

@@ -531,10 +531,6 @@ BarWidget {
   }
 
   function sourceBadgeColor(player) {
-    var source = sourceName(player).toLowerCase()
-    if (source.indexOf("spotify") !== -1) return Qt.lighter(root.visualizerColor, 1.15)
-    if (source.indexOf("youtube") !== -1) return Qt.darker(root.visualizerColor, 1.15)
-    if (source.indexOf("vlc") !== -1) return Qt.lighter(root.visualizerColor, 1.3)
     return root.visualizerColor
   }
 
@@ -837,7 +833,7 @@ BarWidget {
     if (!activePlayer) return ""
     var t = activePlayer.trackTitle || (activePlayer.metadata && activePlayer.metadata["xesam:title"]) || ""
     var a = activePlayer.trackArtist || (activePlayer.metadata && activePlayer.metadata["xesam:artist"]) || ""
-    if (t) return MediaModel.cleanTitle(t, a)
+    if (t) return MediaModel.cleanTitle(t, a, MediaModel.sourceName(activePlayer))
     if (activePlayer.identity) return MediaModel.sanitizeText(activePlayer.identity)
     if (activePlayer.desktopEntry) return MediaModel.sanitizeText(activePlayer.desktopEntry)
     return "Playing"
@@ -917,7 +913,7 @@ BarWidget {
     artFetchProc.running = false
     artFetchProc.command = [
       "bash", "-c",
-      "set -euo pipefail; URL=\"$1\"; CACHE_FILE=\"$2\"; CACHE_DIR=\"$(dirname \"$CACHE_FILE\")\"; mkdir -p -m 0700 \"$CACHE_DIR\"; TMP_FILE=$(mktemp -p \"$CACHE_DIR\" artwork.XXXXXX); trap 'rm -f \"${TMP_FILE:-}\"' EXIT; if [[ \"$URL\" =~ ^https:// ]]; then HTTP_CODE=$(curl -sS --max-time 3 --max-filesize 2097152 --proto \"=https\" -w \"%{http_code}\" \"$URL\" -o \"$TMP_FILE\" 2>/dev/null || echo \"000\"); if [[ \"$HTTP_CODE\" != \"200\" ]]; then exit 1; fi; elif [[ \"$URL\" =~ ^file://(/.*) ]] || [[ \"$URL\" =~ ^(/.*) ]]; then FILE_PATH=\"${BASH_REMATCH[1]}\"; FILE_PATH=\"${FILE_PATH%%[?#]*}\"; python3 -c '\nimport os,stat,sys\np=sys.argv[1]\nfd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)\nst=os.fstat(fd)\nif not(stat.S_ISREG(st.st_mode) and 4<=st.st_size<=2097152):\n os.close(fd)\n sys.exit(1)\nd=os.read(fd,2097152)\nos.close(fd)\nsys.stdout.buffer.write(d)\n' \"$FILE_PATH\" > \"$TMP_FILE\" 2>/dev/null; else exit 1; fi; MAGIC=$(od -N 12 -A n -t x1 \"$TMP_FILE\" 2>/dev/null | tr -d \" \\n\"); if [[ \"$MAGIC\" =~ ^89504e470d0a1a0a ]] || [[ \"$MAGIC\" =~ ^ffd8 ]] || [[ \"$MAGIC\" =~ ^47494638 ]] || [[ \"$MAGIC\" =~ ^424d ]] || [[ \"$MAGIC\" =~ ^52494646.{8}57454250 ]]; then mv -f \"$TMP_FILE\" \"$CACHE_FILE\"; exit 0; else exit 1; fi",
+      "set -euo pipefail; URL=\"$1\"; CACHE_FILE=\"$2\"; CACHE_DIR=\"$(dirname \"$CACHE_FILE\")\"; mkdir -p -m 0700 \"$CACHE_DIR\"; TMP_FILE=$(mktemp -p \"$CACHE_DIR\" artwork.XXXXXX); trap 'rm -f \"${TMP_FILE:-}\"' EXIT; if [[ \"$URL\" =~ ^https:// ]]; then HTTP_CODE=$(curl -sS --max-redirs 0 --max-time 3 --max-filesize 2097152 --proto \"=https\" -w \"%{http_code}\" \"$URL\" -o \"$TMP_FILE\" 2>/dev/null || echo \"000\"); if [[ \"$HTTP_CODE\" != \"200\" ]]; then exit 1; fi; elif [[ \"$URL\" =~ ^file://(/.*) ]] || [[ \"$URL\" =~ ^(/.*) ]]; then FILE_PATH=\"${BASH_REMATCH[1]}\"; FILE_PATH=\"${FILE_PATH%%[?#]*}\"; python3 -c '\nimport os,stat,sys\np=sys.argv[1]\nfd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)\nst=os.fstat(fd)\nif not(stat.S_ISREG(st.st_mode) and 4<=st.st_size<=2097152):\n os.close(fd)\n sys.exit(1)\nd=os.read(fd,2097152)\nos.close(fd)\nsys.stdout.buffer.write(d)\n' \"$FILE_PATH\" > \"$TMP_FILE\" 2>/dev/null; else exit 1; fi; MAGIC=$(od -N 12 -A n -t x1 \"$TMP_FILE\" 2>/dev/null | tr -d \" \\n\"); if [[ \"$MAGIC\" =~ ^89504e470d0a1a0a ]] || [[ \"$MAGIC\" =~ ^ffd8 ]] || [[ \"$MAGIC\" =~ ^47494638 ]] || [[ \"$MAGIC\" =~ ^424d ]] || [[ \"$MAGIC\" =~ ^52494646.{8}57454250 ]]; then mv -f \"$TMP_FILE\" \"$CACHE_FILE\"; exit 0; else exit 1; fi",
       "--",
       raw,
       root.artworkCachePath
@@ -1031,35 +1027,38 @@ BarWidget {
     return MediaModel.sourceIcon(player)
   }
 
-  function resolveAppIcon(desktopEntry, displayName) {
+  function resolveAppIcon(desktopEntry, displayName, dbusHint) {
     var candidates = []
-    var entry = String(desktopEntry || "").trim()
-    if (entry.length > 0) {
-      candidates.push(entry)
-      candidates.push(entry.toLowerCase())
-    }
-    var name = String(displayName || "").trim()
-    if (name.length > 0) {
-      var lower = name.toLowerCase()
+    function addTokenVariants(raw) {
+      var s = String(raw || "").trim()
+      if (!s) return
+      candidates.push(s)
+      var lower = s.toLowerCase()
       candidates.push(lower)
+      var dotIdx = s.lastIndexOf(".")
+      if (dotIdx !== -1 && dotIdx + 1 < s.length) {
+        var tail = s.slice(dotIdx + 1)
+        candidates.push(tail)
+        candidates.push(tail.toLowerCase())
+      }
       candidates.push(lower.replace(/\s+/g, "-"))
       candidates.push(lower.replace(/[^a-z0-9]+/g, ""))
+      var words = lower.split(/[^a-z0-9]+/)
+      if (words.length > 1) {
+        for (var w = 0; w < words.length; w++) {
+          if (words[w].length >= 3) candidates.push(words[w])
+        }
+      }
     }
-    var guesses = {
-      "Spotify": ["spotify"],
-      "YouTube": ["youtube", "google-youtube"],
-      "Twitch": ["twitch"],
-      "VLC": ["vlc"],
-      "Firefox": ["firefox", "firefox-esr"],
-      "Chrome": ["google-chrome", "google-chrome-stable", "chromium"],
-      "Brave": ["brave-desktop", "brave-browser", "brave"],
-      "Edge": ["microsoft-edge", "microsoft-edge-stable"],
-      "SoundCloud": ["soundcloud"],
-      "Netflix": ["netflix"],
-      "MPV": ["mpv", "io.mpv.Mpv"]
+
+    addTokenVariants(desktopEntry)
+    addTokenVariants(displayName)
+    if (dbusHint) {
+      var cleanDbus = String(dbusHint)
+        .replace(/^org\.mpris\.MediaPlayer2\./i, "")
+        .replace(/[\._]instance.*$/i, "")
+      addTokenVariants(cleanDbus)
     }
-    var extra = guesses[name] || []
-    for (var g = 0; g < extra.length; g++) candidates.push(extra[g])
 
     var tried = {}
     for (var i = 0; i < candidates.length; i++) {
@@ -1074,7 +1073,7 @@ BarWidget {
 
   function appIconSource(player) {
     if (!player) return ""
-    return resolveAppIcon(player.desktopEntry, MediaModel.sourceName(player))
+    return resolveAppIcon(player.desktopEntry, MediaModel.sourceName(player), player.dbusName)
   }
 
   readonly property string activeAppIcon: {
@@ -2336,7 +2335,7 @@ BarWidget {
                 if (!player) return "Active Player"
                 var t = player.trackTitle || (player.metadata && player.metadata["xesam:title"]) || ""
                 var a = player.trackArtist || (player.metadata && player.metadata["xesam:artist"]) || ""
-                if (t) return MediaModel.cleanTitle(t, a)
+                if (t) return MediaModel.cleanTitle(t, a, MediaModel.sourceName(activePlayer))
                 return MediaModel.sanitizeText(player.identity || "Active Player")
               }
               property bool hovered: false
