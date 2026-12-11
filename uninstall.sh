@@ -24,9 +24,15 @@ LYRICS_DIR="${HOME}/.config/omarchy/plugins/${LYRICS_PLUGIN_ID}"
 
 echo -e "${YELLOW}==>${NC} Uninstalling ${RED}Tide${NC} [${PLUGIN_ID}]..."
 
+# Clean up configuration in shell.json BEFORE moving TARGET_DIR, because
+# uninstall.sh is normally invoked from inside TARGET_DIR itself.
+PLUGIN_ID="${PLUGIN_ID}" STOCK_PLUGIN_ID="${STOCK_PLUGIN_ID}" \
+LYRICS_PLUGIN_ID="${LYRICS_PLUGIN_ID}" BAR_SECTION="${BAR_SECTION}" BAR_ANCHOR_ID="${BAR_ANCHOR_ID}" \
+python3 "${SCRIPT_DIR}/scripts/configure_bar.py" --action disable
+
 # Back up the plugin directory instead of deleting it outright, in case this
 # was run by mistake or the user wants their local edits back.
-if [ -d "${TARGET_DIR}" ]; then
+if [ -d "${TARGET_DIR}" ] && [ ! -L "${TARGET_DIR}" ]; then
     BACKUP_DIR="$(dirname "${TARGET_DIR}")/.$(basename "${TARGET_DIR}").bak.$(date +%Y%m%d%H%M%S)"
     mv "${TARGET_DIR}" "${BACKUP_DIR}"
     echo -e "${BLUE}==>${NC} Removed plugin directory: ${TARGET_DIR}"
@@ -44,11 +50,6 @@ if [ -f "${CLI_HELPER}" ] && grep -q "change the Tide bar visualizer" "${CLI_HEL
     rm -f "${CLI_HELPER}"
     echo -e "${BLUE}==>${NC} Removed terminal helper: ${CLI_HELPER}"
 fi
-
-# Clean up configuration in shell.json
-PLUGIN_ID="${PLUGIN_ID}" STOCK_PLUGIN_ID="${STOCK_PLUGIN_ID}" \
-LYRICS_PLUGIN_ID="${LYRICS_PLUGIN_ID}" BAR_SECTION="${BAR_SECTION}" BAR_ANCHOR_ID="${BAR_ANCHOR_ID}" \
-python3 "${SCRIPT_DIR}/scripts/configure_bar.py" --action disable
 
 # Reload Omarchy Shell
 if command -v omarchy >/dev/null 2>&1; then

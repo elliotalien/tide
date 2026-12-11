@@ -5,6 +5,7 @@ import Quickshell.Io
 import Quickshell.Services.Mpris
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "MediaModel.js" as MediaModel
 
 BarWidget {
@@ -37,7 +38,7 @@ BarWidget {
     // the two states would be pixel-identical. Opacity does the heavy lifting
     // and the accent is the bonus signal on themes that have a distinct one.
     readonly property bool hasIcon: glyphIcon.length > 0 && transportIcon.status === Image.Ready
-    readonly property color iconColor: transportButton.active ? Color.accent : popup.fg
+    readonly property color iconColor: transportButton.active ? Commons.Color.accent : popup.fg
     readonly property real iconOpacity: transportButton.active ? 1.0
       : (transportHover.containsMouse ? 0.75 : 0.4)
 
@@ -48,12 +49,12 @@ BarWidget {
     anchors.verticalCenter: parent.verticalCenter
     radius: width / 2
     color: !enabled ? "transparent"
-      : primary ? (transportHover.containsMouse ? Qt.lighter(Color.accent, 1.12) : Color.accent)
-      : (transportHover.containsMouse ? Style.hoverFillFor(popup.fg, Color.accent) : "transparent")
-    borderSpec: primary || !enabled || !bordered ? Border.none() : Border.controlSpec("normal", popup.fg, Color.accent)
+      : primary ? (transportHover.containsMouse ? Qt.lighter(Commons.Color.accent, 1.12) : Commons.Color.accent)
+      : (transportHover.containsMouse ? Style.hoverFillFor(popup.fg, Commons.Color.accent) : "transparent")
+    borderSpec: primary || !enabled || !bordered ? Border.none() : Border.controlSpec("normal", popup.fg, Commons.Color.accent)
     opacity: enabled ? 1.0 : 0.35
 
-    Behavior on color { ColorAnimation { duration: 140 } }
+    Behavior on color { ColorAnimation { duration: Style.duration(140) } }
 
     // SVG icon when provided; the font glyph only renders when the image
     // can't load. The artwork is drawn only as an alpha mask and every pixel
@@ -86,8 +87,8 @@ BarWidget {
       visible: transportButton.hasIcon
       color: transportButton.iconColor
       opacity: transportButton.iconOpacity
-      Behavior on color { ColorAnimation { duration: 160 } }
-      Behavior on opacity { NumberAnimation { duration: 160 } }
+      Behavior on color { ColorAnimation { duration: Style.duration(160) } }
+      Behavior on opacity { NumberAnimation { duration: Style.duration(160) } }
       layer.enabled: transportButton.hasIcon
       layer.effect: MultiEffect {
         maskEnabled: true
@@ -102,7 +103,7 @@ BarWidget {
       visible: !transportButton.hasIcon
       text: transportButton.glyph
       textFormat: Text.PlainText
-      color: transportButton.primary ? Color.background : popup.fg
+      color: transportButton.primary ? Commons.Color.background : popup.fg
       font.family: root.bar ? root.bar.fontFamily : Style.font.family
       font.pixelSize: transportButton.primary ? Style.font.iconLarge : Style.font.body
       font.bold: true
@@ -164,6 +165,7 @@ BarWidget {
   // the settings watcher's readback off while an interaction persists a value.
   property bool _writeModeGate: false
   property bool _writeTextGate: false
+  property bool _persistingSetting: false
 
   onVisualizerModeChanged: {
     if (!_writeModeGate) return
@@ -182,6 +184,7 @@ BarWidget {
   // settings-delta patch after our own write). Tolerates "wave"/"true" string
   // values for robustness; anything invalid falls through to the defaults.
   function applyVisualizerSettings() {
+    if (_persistingSetting) return
     var rawMode = root.setting("visualizerMode", null)
     var mode = (rawMode === "wave" || rawMode === "bars" || rawMode === "dots"
       || rawMode === "particles" || rawMode === "pulse") ? rawMode : "wave"
@@ -196,14 +199,9 @@ BarWidget {
 
   Component.onCompleted: applyVisualizerSettings()
 
-  // Round-trip one preference into shell.json. The write gates exist because
-  // updateEntryInline -> persistShellConfig reloads shell.json, which re-pushes
-  // the merged settings into every live instance (per-monitor copies included);
-  // without a gate the watcher would treat our own write as an external change
-  // and re-apply the previous value back over it. persistShellConfig's reload
-  // is synchronous, so a function-scoped local flag would already be false by
-  // the time the re-entrant settings push landed - the gate lives in a
-  // property instead so it survives across those notifications.
+  // Round-trip one preference into shell.json. `_persistingSetting` suppresses
+  // any synchronous re-entrant settings push emitted while `updateEntryInline`
+  // writes and reloads shell.json, without leaving the write gates stuck armed.
   function persistVisualizerSetting(key, value) {
     var shellObj = root.bar ? root.bar.shell : null
     if (!shellObj || typeof shellObj.updateEntryInline !== "function") return
@@ -220,9 +218,12 @@ BarWidget {
       for (var k in src) if (k !== "id") payload[k] = src[k]
     }
     payload[key] = value
-    if (key === "visualizerMode") _writeModeGate = true
-    else if (key === "showText") _writeTextGate = true
-    shellObj.updateEntryInline(root.moduleName, payload)
+    _persistingSetting = true
+    try {
+      shellObj.updateEntryInline(root.moduleName, payload)
+    } finally {
+      _persistingSetting = false
+    }
   }
 
   // Validate and apply a flow mode change, then persist it exactly like the
@@ -252,10 +253,10 @@ BarWidget {
     function ping(): string { return "ok" }
 
     // Pushed by the lyrics companion whenever its panel opens or closes,
-    // including its own auto-close. See lyricsPanelOpen below for why the
-    // state has to travel this way rather than being read directly.
+    // including its own auto-close. Broadcast to every bar instance so
+    // multi-monitor setups stay in sync.
     function setLyricsOpen(value: string): string {
-      root.lyricsPanelOpen = (value === "true" || value === "1")
+      root.setLyricsPanelOpen(value === "true" || value === "1")
       return "ok"
     }
 
@@ -395,7 +396,7 @@ BarWidget {
   readonly property real liveAudioLevel: (mediaService && mediaService.audioLevel) || 0
   readonly property bool hasLiveAudioLevel: Boolean(mediaService && mediaService.hasLiveAudioLevel)
   readonly property color visualizerColor: {
-    var foreground = root.bar ? root.bar.barForeground : Color.foreground
+    var foreground = root.bar ? root.bar.barForeground : Commons.Color.foreground
     if (root.currentEnergy > 0.82) return Qt.lighter(foreground, 1.35)
     if (root.currentEnergy > 0.58) return Qt.lighter(foreground, 1.15)
     return foreground
@@ -422,19 +423,6 @@ BarWidget {
     } else {
       resumeSnap = false
     }
-    // Stremio has no live Position feed, so a play/pause edge is the only cue
-    // to stop or restart the interpolation clock at the current estimate
-    // instead of adding paused wall time to the saved position. Only the open
-    // popup runs that clock; a closed one re-fetches on reopen.
-    if (root.popupOpen && root.isStremioPlayer && root.stremioState) {
-      root.stremioState = {
-        duration: root.stremioState.duration,
-        savedPosition: root.stremioState.savedPosition,
-        position: root.trackPosition,
-        savedAt: root.stremioState.savedAt
-      }
-      root.stremioAnchorMs = Date.now()
-    }
   }
 
   Timer {
@@ -445,142 +433,19 @@ BarWidget {
 
   Behavior on currentEnergy {
     enabled: !root.resumeSnap
-    NumberAnimation { duration: 160; easing.type: Easing.OutQuad }
+    NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutQuad }
   }
   onCurrentEnergyChanged: waveCanvas.requestPaint()
 
-  // Stremio's MPRIS player omits mpris:length, always reports Position=0 and
-  // sets CanSeek=false (verified live). The generic path would therefore treat
-  // the player's fake length as the track length and draw a full bar with 0:00
-  // remaining. Stremio's LocalStorage does keep the real duration and a
-  // periodically saved resume position; those drive the popup timeline
-  // instead. The saved position is interpolated while playing and reseeded
-  // whenever Stremio writes a newer save (roughly every three minutes), so a
-  // seek made inside Stremio can take that long to appear here.
-  readonly property bool isStremioPlayer: activePlayer
-    ? MediaModel.sourceName(activePlayer) === "Stremio"
-    : false
-  readonly property string stremioImdbId: {
-    if (!root.isStremioPlayer || !activePlayer) return ""
-    var meta = activePlayer.metadata || {}
-    var raw = String(activePlayer.trackArtUrl || meta["mpris:artUrl"] || meta["xesam:artUrl"] || "")
-    var match = raw.match(/(tt\d{6,})/)
-    return match ? match[1] : ""
-  }
-  readonly property string stremioRawTitle: {
-    if (!root.isStremioPlayer || !activePlayer) return ""
-    var meta = activePlayer.metadata || {}
-    return String(activePlayer.trackTitle || meta["xesam:title"] || root.title || "")
-  }
-  // Stremio labels series episodes "Name (4x1)" over MPRIS; accept the common
-  // S4E1 spelling too so a different Stremio build still matches its state.
-  readonly property var stremioEpisodeTag: {
-    var text = root.stremioRawTitle
-    var match = text.match(/\((\d{1,3})\s*[xX]\s*(\d{1,4})\)/)
-      || text.match(/\bS(\d{1,3})\s*[Ee](\d{1,4})\b/)
-    return match ? [Number(match[1]), Number(match[2])] : null
-  }
-  readonly property int stremioSeason: root.stremioEpisodeTag ? root.stremioEpisodeTag[0] : -1
-  readonly property int stremioEpisode: root.stremioEpisodeTag ? root.stremioEpisodeTag[1] : -1
-  readonly property string stremioSourceKey: {
-    if (!root.isStremioPlayer || !root.stremioImdbId) return ""
-    return root.stremioImdbId + "|" + root.stremioSeason + "|" + root.stremioEpisode
-  }
-  readonly property string stremioStateScript: String(Qt.resolvedUrl("scripts/stremio_state.py")).replace(/^file:\/\//, "")
-  // Latest saved state for the current video: { duration, savedPosition,
-  // position, savedAt }. `position` is the value seeded at stremioAnchorMs;
-  // the 250ms timeline timer adds elapsed playback time from there.
-  property var stremioState: null
-  property double stremioAnchorMs: 0
-  // Stremio reports CanSeek=false, so its timeline is display-only.
-  readonly property bool timelineSeekable: !root.isStremioPlayer
+  readonly property bool timelineSeekable: Boolean(activePlayer && activePlayer.canSeek)
 
   readonly property real trackLength: {
-    if (root.isStremioPlayer) {
-      var stremio = root.stremioState
-      if (!stremio) return 0
-      var saved = Number(stremio.duration)
-      return isFinite(saved) && saved > 0 ? saved : 0
-    }
     var value = activePlayer && Number(activePlayer.length)
     if (!isFinite(value) || value <= 0) return 0
     return value > 1000000 ? value / 1000000 : value
   }
   property real trackPosition: 0
   readonly property real trackProgress: trackLength > 0 ? Math.max(0, Math.min(1, trackPosition / trackLength)) : 0
-
-  function resetStremioTimeline() {
-    root.stremioState = null
-    root.stremioAnchorMs = 0
-  }
-
-  function refreshStremioState() {
-    var key = root.stremioSourceKey
-    if (!key) {
-      root.resetStremioTimeline()
-      if (stremioStateProc.running) {
-        root.stremioFetchIgnoreExit = true
-        stremioStateProc.running = false
-      }
-      return
-    }
-    if (stremioStateProc.running) {
-      if (root.stremioFetchKey === key) return
-      // Process.running = false only terminates the old python3; its exited
-      // signal still fires, so ignore exactly that stale result.
-      root.stremioFetchIgnoreExit = true
-      stremioStateProc.running = false
-    }
-    var command = ["python3", root.stremioStateScript, "--imdb", root.stremioImdbId]
-    if (root.stremioSeason >= 0 && root.stremioEpisode >= 0) {
-      command.push("--season", String(root.stremioSeason))
-      command.push("--episode", String(root.stremioEpisode))
-    }
-    root.stremioFetchKey = key
-    root.stremioFetchIgnoreExit = false
-    stremioStateProc.command = command
-    stremioStateProc.running = true
-  }
-
-  function applyStremioState(payload) {
-    var previous = root.stremioState
-    var duration = payload ? Number(payload.duration) / 1000 : 0
-    var savedPosition = payload ? Number(payload.position) / 1000 : 0
-    var savedAt = payload ? Number(payload.savedAt) : 0
-    if (!isFinite(duration) || duration <= 0
-        || !isFinite(savedPosition) || savedPosition < 0) {
-      root.resetStremioTimeline()
-      root.trackPosition = 0
-      return
-    }
-    savedPosition = Math.min(savedPosition, duration)
-
-    // Stremio did not write a new save since the last poll. Keep the local
-    // estimate: it advances with the clock and survives pauses without
-    // re-adding wall time from an unchanged save timestamp.
-    if (previous && previous.savedAt === savedAt
-        && previous.savedPosition === savedPosition
-        && previous.duration === duration) {
-      if (!root.stremioAnchorMs) root.stremioAnchorMs = Date.now()
-      return
-    }
-
-    // New save: start from the saved position plus the time already played
-    // since Stremio wrote it, then let the local anchor take over.
-    var position = savedPosition
-    if (root.isPlaying && isFinite(savedAt) && savedAt > 0) {
-      position = Math.min(duration, position + Math.max(0, Date.now() - savedAt) / 1000)
-    }
-    root.stremioState = {
-      duration: duration,
-      savedPosition: savedPosition,
-      position: position,
-      savedAt: savedAt
-    }
-    root.stremioAnchorMs = Date.now()
-    root.trackPosition = position
-    root.reseedPositionSync(position)
-  }
 
   // Local position estimate, fed by MediaModel.samplePosition: the raw MPRIS
   // sample is frozen for players that never announce Position changes (Chrome,
@@ -607,19 +472,6 @@ BarWidget {
       trackPosition = 0
       positionSyncSignature = ""
       positionSync = { position: 0, reported: -1, sampleMs: 0 }
-      return
-    }
-    if (root.isStremioPlayer) {
-      if (!root.stremioState) {
-        root.trackPosition = 0
-        return
-      }
-      var elapsed = root.isPlaying
-        ? Math.max(0, Date.now() - root.stremioAnchorMs) / 1000
-        : 0
-      var estimate = root.stremioState.position + elapsed
-      if (root.trackLength > 0) estimate = Math.min(estimate, root.trackLength)
-      root.trackPosition = Math.max(0, estimate)
       return
     }
     // Track switch: start over from zero instead of seeding from the previous
@@ -674,44 +526,6 @@ BarWidget {
     onTriggered: root.syncTrackPosition()
   }
 
-  // Stremio's own saves land every few minutes; poll only while the panel is
-  // open so a new save (or a seek made inside Stremio) is eventually picked up
-  // without leaving a helper process running in the background.
-  Timer {
-    interval: 20000
-    running: root.popupOpen && root.isStremioPlayer && root.stremioSourceKey !== ""
-    repeat: true
-    onTriggered: root.refreshStremioState()
-  }
-
-  property string stremioFetchKey: ""
-  property bool stremioFetchIgnoreExit: false
-
-  Process {
-    id: stremioStateProc
-    stdout: StdioCollector {
-      id: stremioStateOutput
-      waitForEnd: true
-    }
-    onExited: function(exitCode) {
-      if (root.stremioFetchIgnoreExit) {
-        root.stremioFetchIgnoreExit = false
-        return
-      }
-      // A newer video replaced this lookup while python3 was still running.
-      if (root.stremioFetchKey !== root.stremioSourceKey) return
-      // Exit 1 means Stremio has not saved a state for this video yet (it
-      // writes one shortly after playback starts) or the database could not
-      // be read; leaving the timeline empty is honest, and the next poll
-      // retries. A track change already cleared the previous video's state.
-      if (exitCode !== 0) return
-      var payload = null
-      try { payload = JSON.parse(stremioStateOutput.text || "") }
-      catch (error) { payload = null }
-      root.applyStremioState(payload)
-    }
-  }
-
   function sourceBadgeColor(player) {
     var source = sourceName(player).toLowerCase()
     if (source.indexOf("spotify") !== -1) return Qt.lighter(root.visualizerColor, 1.15)
@@ -746,10 +560,17 @@ BarWidget {
   readonly property string lyricsModuleName: "io.github.elliotalien.tide-lyrics"
   property bool lyricsPanelOpen: false
 
+  function setLyricsPanelOpen(open) {
+    var items = (bar && typeof bar.moduleWidgets === "function")
+      ? bar.moduleWidgets(moduleName) : [root]
+    for (var i = 0; i < items.length; i++) {
+      if (items[i]) items[i].lyricsPanelOpen = open
+    }
+  }
+
   // Pushes only arrive while both widgets are alive, so a hot reload of this
   // file can leave the bool stale. Ask for a fresh report whenever the player
-  // popup opens - that is the only time the mic is on screen, and the popup
-  // already does heavier work (an LRCLIB probe) on the same signal.
+  // popup opens - that is the only time the mic is on screen.
   function requestLyricsReport() {
     Quickshell.execDetached(["omarchy-shell", root.lyricsModuleName, "report"])
   }
@@ -791,7 +612,12 @@ BarWidget {
   property int artGeneration: 0
   property int artFetchGeneration: 0
   readonly property string rawCandidateArtUrl: {
-    if (mediaService && mediaService.artUrl) return MediaModel.sanitizeArtUrl(mediaService.artUrl)
+    // When Tide's own service owns artwork resolution (exposes artUrl), mirror
+    // it exclusively so a track-change fetch in Service.qml never races with a
+    // duplicate per-monitor fetch here on the shared artwork.cache file.
+    if (mediaService && typeof mediaService.artUrl === "string") {
+      return mediaService.artUrl ? MediaModel.sanitizeArtUrl(mediaService.artUrl) : ""
+    }
     if (!activePlayer) return ""
     return MediaModel.extractArtUrl(activePlayer)
   }
@@ -860,137 +686,6 @@ BarWidget {
     }
   }
 
-  // The synced-lyrics widget only asks LRCLIB after it is opened, and this
-  // widget cannot read another plugin's state. Probe LRCLIB here as well so the
-  // popup only offers lyrics for tracks that actually resolve to a record; a
-  // mic button that opens an empty panel is a dead end.
-  // requestKey -> { available, at }. A hit lasts the session; a miss expires so
-  // an LRCLIB outage cannot hide the button for a song that does have lyrics.
-  property var lyricsAvailabilityCache: ({})
-  property string lyricsProbeKey: ""
-  property string lyricsProbeStage: ""
-  property var lyricsProbeCandidates: []
-  property var lyricsProbeFallback: null
-  property bool lyricsProbeIgnoreExit: false
-  readonly property string lyricsTrackKey: root.artist + "\n" + root.title
-  readonly property bool lyricsAvailable: {
-    var entry = root.lyricsAvailabilityCache[root.lyricsTrackKey]
-    return Boolean(entry && entry.available === true)
-  }
-
-  function setLyricsAvailability(available) {
-    var key = root.lyricsProbeKey
-    if (!key) return
-    var cache = Object.assign({}, root.lyricsAvailabilityCache)
-    cache[key] = { available: available === true, at: Date.now() }
-    root.lyricsAvailabilityCache = cache
-  }
-
-  function probeLyricsAvailability() {
-    if (!root.title || !root.activePlayer) return
-    var key = root.lyricsTrackKey
-    var cached = root.lyricsAvailabilityCache[key]
-    if (cached && (cached.available === true || Date.now() - cached.at < 300000)) return
-    if (root.lyricsProbeKey === key && lyricsProbeProc.running) return
-    root.lyricsProbeKey = key
-    root.lyricsProbeStage = ""
-    root.lyricsProbeFallback = null
-    root.lyricsProbeCandidates = MediaModel.lyricsQueryCandidates(root.title)
-    root.beginLyricsProbe("get")
-  }
-
-  function beginLyricsProbe(stage) {
-    var url = ""
-    if (stage === "get") {
-      root.lyricsProbeStage = "get"
-      url = "https://lrclib.net/api/get?artist_name=" + encodeURIComponent(root.artist)
-        + "&track_name=" + encodeURIComponent(root.title)
-    } else {
-      var next = root.lyricsProbeCandidates.length > 0 ? root.lyricsProbeCandidates.shift() : ""
-      if (next) {
-        root.lyricsProbeStage = "search"
-        url = "https://lrclib.net/api/search?track_name=" + encodeURIComponent(next)
-      } else {
-        // The companion falls back to the exact record even when its length
-        // disagrees with the playing track, so count that as available too.
-        root.setLyricsAvailability(root.lyricsProbeFallback !== null)
-        return
-      }
-    }
-    if (lyricsProbeProc.running) {
-      // Process.running = false only terminates the old curl; it still emits
-      // exited, and that stale exit would otherwise be attributed to this
-      // request. Ignore exactly that one exit.
-      root.lyricsProbeIgnoreExit = true
-      lyricsProbeProc.running = false
-    }
-    // Same request shape as the lyrics companion, so both widgets agree on
-    // which tracks LRCLIB can serve.
-    lyricsProbeProc.command = [
-      "curl", "-fsSL", "--max-time", "8", "--proto", "=https",
-      "--max-filesize", "2097152",
-      "-A", "Tide/1.0 (Omarchy shell bar widget)",
-      "--retry", "2", "--retry-delay", "1", "--retry-max-time", "12",
-      url
-    ]
-    lyricsProbeProc.running = true
-  }
-
-  Process {
-    id: lyricsProbeProc
-    stdout: StdioCollector {
-      id: lyricsProbeOutput
-      waitForEnd: true
-    }
-    onExited: function(exitCode) {
-      // Exit of a curl this widget cancelled (track changed mid-request).
-      if (root.lyricsProbeIgnoreExit) {
-        root.lyricsProbeIgnoreExit = false
-        return
-      }
-      // A newer track replaced this lookup while curl was still running.
-      if (root.lyricsProbeKey !== root.lyricsTrackKey) return
-
-      var payload = null
-      if (exitCode === 0) {
-        try { payload = JSON.parse(lyricsProbeOutput.text || "") }
-        catch (error) { payload = null }
-      }
-
-      if (root.lyricsProbeStage === "get") {
-        var record = (payload && typeof payload === "object" && !Array.isArray(payload)) ? payload : null
-        var hasText = record && (String(record.syncedLyrics || "").trim() !== ""
-          || String(record.plainLyrics || "").trim() !== "")
-        if (hasText) {
-          var duration = Number(record.duration)
-          var aligned = root.trackLength <= 0 || !isFinite(duration) || duration <= 0
-            || Math.abs(duration - root.trackLength) <= 5
-          if (aligned) { root.setLyricsAvailability(true); return }
-          // Mismatched cut: the companion keeps it as a last-resort fallback
-          // while searching for a better one, so this track still counts.
-          root.lyricsProbeFallback = record
-        }
-        root.beginLyricsProbe("search")
-        return
-      }
-
-      // Search stage: any candidate carrying lyrics is enough for the button,
-      // regardless of duration ranking (the companion ranks, never discards
-      // text-carrying records entirely).
-      var records = Array.isArray(payload) ? payload : []
-      for (var i = 0; i < records.length; i++) {
-        var candidate = records[i]
-        if (!candidate) continue
-        if (String(candidate.syncedLyrics || "").trim() !== ""
-            || String(candidate.plainLyrics || "").trim() !== "") {
-          root.setLyricsAvailability(true)
-          return
-        }
-      }
-      root.beginLyricsProbe("search")
-    }
-  }
-
   readonly property string artworkSource: root.artUrl !== ""
     ? root.artUrl
     : "file://" + root.artworkCachePath
@@ -1008,37 +703,9 @@ BarWidget {
   // stale on reopen: reseed from the last known position, otherwise the whole
   // closed interval would be added back in one jump.
   onPopupOpenChanged: {
-    if (!popupOpen) {
-      // Never leave an in-flight state lookup running for a closed panel.
-      if (stremioStateProc.running) {
-        root.stremioFetchIgnoreExit = true
-        stremioStateProc.running = false
-      }
-      return
-    }
-    probeLyricsAvailability()
+    if (!popupOpen) return
     requestLyricsReport()
-    if (root.isStremioPlayer) {
-      // The saved position may be minutes (or hours) older than the last
-      // close, and the local lock is gone, so start from a fresh snapshot
-      // instead of extrapolating from a stale anchor.
-      root.resetStremioTimeline()
-      root.trackPosition = 0
-      root.refreshStremioState()
-    } else {
-      reseedPositionSync(trackPosition)
-    }
-  }
-  // Track changes while the panel is open must re-check the new song; while it
-  // is closed the probe runs on the next open instead of hitting LRCLIB for
-  // every song the bar merely displays.
-  onLyricsTrackKeyChanged: if (root.popupOpen) root.probeLyricsAvailability()
-  // A Stremio episode change (or Stremio stopping) invalidates the saved
-  // timeline; hide it until the new video's own state resolves.
-  onStremioSourceKeyChanged: {
-    root.resetStremioTimeline()
-    root.trackPosition = 0
-    if (root.popupOpen && root.stremioSourceKey) root.refreshStremioState()
+    reseedPositionSync(trackPosition)
   }
   property bool isMinimized: false
   function close() { popupOpen = false }
@@ -1139,7 +806,7 @@ BarWidget {
   implicitHeight: barSize
 
   Behavior on implicitWidth {
-    NumberAnimation { duration: 250; easing.type: Easing.OutCubic }
+    NumberAnimation { duration: Style.duration(250); easing.type: Easing.OutCubic }
   }
 
   // Bar Pill Capsule - Dynamic Continuous Flow Audio Visualizer
@@ -1153,14 +820,14 @@ BarWidget {
       : (root.showText ? (flowRow.implicitWidth + Style.space(16)) : Style.space(110))
     radius: height / 2
     clip: true
-    color: clickArea.containsMouse ? Util.alpha(root.bar ? root.bar.barForeground : Color.foreground, 0.05) : "transparent"
+    color: clickArea.containsMouse ? Util.alpha(root.bar ? root.bar.barForeground : Commons.Color.foreground, 0.05) : "transparent"
     borderSpec: Border.none()
 
     Behavior on width {
-      NumberAnimation { duration: 250; easing.type: Easing.OutCubic }
+      NumberAnimation { duration: Style.duration(250); easing.type: Easing.OutCubic }
     }
     Behavior on color {
-      ColorAnimation { duration: 180 }
+      ColorAnimation { duration: Style.duration(180) }
     }
 
     // Dynamic Multi-Mode Continuous Audio Visualizer Canvas
@@ -1183,7 +850,8 @@ BarWidget {
       // drop visibly speeds the motion up, not just its amplitude.
       FrameAnimation {
         id: phaseDriver
-        running: root.isPlaying
+        running: root.isPlaying && root.visible && !root.isMinimized && !Style.reduceMotion
+          && !root.underFullscreen && (!root.bar || (!root.bar.barHidden && !root.bar.sessionLocked))
         readonly property real baseRate: (Math.PI * 2) / 2.2
 
         onTriggered: {
@@ -1337,11 +1005,11 @@ BarWidget {
         anchors.centerIn: parent
         text: "󰝚"
         textFormat: Text.PlainText
-        color: root.isPlaying ? root.visualizerColor : (clickArea.containsMouse ? root.visualizerColor : (root.bar ? root.bar.barForeground : Color.foreground))
+        color: root.isPlaying ? root.visualizerColor : (clickArea.containsMouse ? root.visualizerColor : (root.bar ? root.bar.barForeground : Commons.Color.foreground))
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.body
         font.bold: true
-        Behavior on color { ColorAnimation { duration: 140 } }
+        Behavior on color { ColorAnimation { duration: Style.duration(140) } }
       }
     }
 
@@ -1354,11 +1022,11 @@ BarWidget {
         anchors.centerIn: parent
         text: root.hasMedia ? root.sourceIcon(root.activePlayer) : "󰝚"
         textFormat: Text.PlainText
-        color: root.isPlaying ? root.visualizerColor : (root.hasMedia ? (root.bar ? root.bar.barForeground : Color.foreground) : Qt.darker(root.bar ? root.bar.barForeground : Color.foreground, 1.4))
+        color: root.isPlaying ? root.visualizerColor : (root.hasMedia ? (root.bar ? root.bar.barForeground : Commons.Color.foreground) : Qt.darker(root.bar ? root.bar.barForeground : Commons.Color.foreground, 1.4))
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.body
         font.bold: true
-        Behavior on color { ColorAnimation { duration: 140 } }
+        Behavior on color { ColorAnimation { duration: Style.duration(140) } }
       }
     }
 
@@ -1375,14 +1043,14 @@ BarWidget {
         anchors.verticalCenter: parent.verticalCenter
         text: root.hasMedia ? root.sourceIcon(root.activePlayer) : "󰝚"
         textFormat: Text.PlainText
-        color: root.isPlaying ? root.visualizerColor : (root.hasMedia ? (root.bar ? root.bar.barForeground : Color.foreground) : Qt.darker(root.bar ? root.bar.barForeground : Color.foreground, 1.4))
+        color: root.isPlaying ? root.visualizerColor : (root.hasMedia ? (root.bar ? root.bar.barForeground : Commons.Color.foreground) : Qt.darker(root.bar ? root.bar.barForeground : Commons.Color.foreground, 1.4))
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.body
         font.bold: true
 
         Behavior on color {
           enabled: !root.bar || root.bar.foregroundAnimationEnabled
-          ColorAnimation { duration: 160 }
+          ColorAnimation { duration: Style.duration(160) }
         }
       }
 
@@ -1400,7 +1068,7 @@ BarWidget {
           visible: !root.hasMedia
           text: "Music"
           textFormat: Text.PlainText
-          color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.4)
+          color: Qt.darker(root.bar ? root.bar.foreground : Commons.Color.foreground, 1.4)
           font.family: root.bar ? root.bar.fontFamily : Style.font.family
           font.pixelSize: Style.font.bodySmall
           font.bold: true
@@ -1419,7 +1087,7 @@ BarWidget {
             id: titleText
             text: root.title
             textFormat: Text.PlainText
-            color: root.bar ? root.bar.barForeground : Color.foreground
+            color: root.bar ? root.bar.barForeground : Commons.Color.foreground
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.bodySmall
             font.bold: true
@@ -1431,7 +1099,7 @@ BarWidget {
             visible: root.artist !== ""
             text: "·"
             textFormat: Text.PlainText
-            color: Qt.darker(root.bar ? root.bar.barForeground : Color.foreground, 1.5)
+            color: Qt.darker(root.bar ? root.bar.barForeground : Commons.Color.foreground, 1.5)
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.bodySmall
             anchors.verticalCenter: parent.verticalCenter
@@ -1442,7 +1110,7 @@ BarWidget {
             visible: root.artist !== ""
             text: root.artist
             textFormat: Text.PlainText
-            color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.3)
+            color: Qt.darker(root.bar ? root.bar.foreground : Commons.Color.foreground, 1.3)
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.bodySmall
             anchors.verticalCenter: parent.verticalCenter
@@ -1450,7 +1118,9 @@ BarWidget {
 
           SequentialAnimation on x {
             id: scrollAnim
-            running: titleRow.needsScroll && !root.popupOpen && (!root.bar || !root.bar.vertical) && root.hasMedia && !root.isMinimized && root.showText
+            running: titleRow.needsScroll && !root.popupOpen && root.visible && !root.underFullscreen
+              && !Style.reduceMotion && (!root.bar || (!root.bar.vertical && !root.bar.barHidden && !root.bar.sessionLocked))
+              && root.hasMedia && !root.isMinimized && root.showText
             loops: Animation.Infinite
             // A stopped animation leaves x at its last animated value. Without
             // this reset, a long title that scrolled and is then replaced by a
@@ -1458,16 +1128,16 @@ BarWidget {
             // its beginning until another long title starts scrolling.
             onRunningChanged: if (!running) titleRow.x = 0
 
-            PauseAnimation { duration: 2500 }
+            PauseAnimation { duration: Style.duration(2500) }
             NumberAnimation {
               to: -(titleRow.implicitWidth - scrollClip.width)
-              duration: Math.max(3000, (titleRow.implicitWidth - scrollClip.width) * 35)
+              duration: Style.duration(Math.max(3000, (titleRow.implicitWidth - scrollClip.width) * 35))
               easing.type: Easing.Linear
             }
-            PauseAnimation { duration: 2000 }
+            PauseAnimation { duration: Style.duration(2000) }
             NumberAnimation {
               to: 0
-              duration: Math.max(1500, (titleRow.implicitWidth - scrollClip.width) * 15)
+              duration: Style.duration(Math.max(1500, (titleRow.implicitWidth - scrollClip.width) * 15))
               easing.type: Easing.InOutQuad
             }
           }
@@ -1525,7 +1195,7 @@ BarWidget {
     readonly property real innerRadius: Math.max(0, Style.cornerRadius - Math.max(
       Border.top(borderSpec) || 0, Border.right(borderSpec) || 0,
       Border.bottom(borderSpec) || 0, Border.left(borderSpec) || 0))
-    readonly property color fg: root.bar ? root.bar.foreground : Color.foreground
+    readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
     readonly property color mutedFg: Qt.darker(fg, 1.35)
     readonly property color dimFg: Qt.darker(fg, 1.6)
 
@@ -1548,7 +1218,7 @@ BarWidget {
         sourceSize.width: Math.round(width * Screen.devicePixelRatio)
         sourceSize.height: Math.round(height * Screen.devicePixelRatio)
         opacity: status === Image.Ready ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: 300; easing.type: Easing.InOutQuad } }
+        Behavior on opacity { NumberAnimation { duration: Style.duration(300); easing.type: Easing.InOutQuad } }
       }
 
       MultiEffect {
@@ -1567,9 +1237,9 @@ BarWidget {
       Rectangle {
         anchors.fill: parent
         gradient: Gradient {
-          GradientStop { position: 0.0; color: Util.alpha(Color.background, 0.28) }
-          GradientStop { position: 0.45; color: Util.alpha(Color.background, 0.62) }
-          GradientStop { position: 1.0; color: Util.alpha(Color.background, 0.9) }
+          GradientStop { position: 0.0; color: Util.alpha(Commons.Color.background, 0.28) }
+          GradientStop { position: 0.45; color: Util.alpha(Commons.Color.background, 0.62) }
+          GradientStop { position: 1.0; color: Util.alpha(Commons.Color.background, 0.9) }
         }
       }
     }
@@ -1654,7 +1324,7 @@ BarWidget {
               source: root.displayedArtworkSource || root.artworkSource
               opacity: status === Image.Ready ? 1 : 0
               visible: source !== "" && status === Image.Ready
-              Behavior on opacity { NumberAnimation { duration: 350; easing.type: Easing.InOutQuad } }
+              Behavior on opacity { NumberAnimation { duration: Style.duration(350); easing.type: Easing.InOutQuad } }
             }
 
             Text {
@@ -1719,6 +1389,7 @@ BarWidget {
           Text {
             id: elapsedTime
             text: root.formatTime(root.trackPosition)
+            textFormat: Text.PlainText
             anchors.left: parent.left
             color: popup.mutedFg
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
@@ -1726,6 +1397,7 @@ BarWidget {
           }
           Text {
             text: "-" + root.formatTime(root.trackLength - root.trackPosition)
+            textFormat: Text.PlainText
             anchors.right: parent.right
             color: popup.dimFg
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
@@ -1837,16 +1509,15 @@ BarWidget {
 
         // Lyrics opens the synced-lyrics panel; pinned to the right edge
         // to mirror the volume button on the left. Borderless like the
-        // other secondary controls. Hidden unless LRCLIB actually has lyrics
-        // for the current track (see probeLyricsAvailability), so it can never
-        // open a panel that only says "No lyrics".
+        // other secondary controls. LRCLIB is only queried after an explicit
+        // click (the companion auto-closes if no lyrics are found).
         TransportButton {
           anchors.right: parent.right
           glyph: ""
           glyphIcon: Qt.resolvedUrl("lyrics-mic.svg")
           bordered: false
           active: root.lyricsPanelOpen
-          visible: root.lyricsAvailable
+          enabled: Boolean(root.activePlayer && root.title)
           onActivated: root.openLyrics()
         }
 
@@ -1874,20 +1545,20 @@ BarWidget {
           BorderSurface {
             anchors.fill: parent
             radius: width / 2
-            color: volumeMouse.containsMouse ? Style.hoverFillFor(popup.fg, Color.accent) : "transparent"
+            color: volumeMouse.containsMouse ? Style.hoverFillFor(popup.fg, Commons.Color.accent) : "transparent"
             borderSpec: Border.none()
 
             Text {
               anchors.centerIn: parent
               text: root.muted ? "󰝟" : (root.volume > 0.5 ? "󰕾" : (root.volume > 0 ? "󰖀" : "󰕿"))
               textFormat: Text.PlainText
-              color: volumeMouse.containsMouse ? Color.accent : popup.fg
+              color: volumeMouse.containsMouse ? Commons.Color.accent : popup.fg
               font.family: root.bar ? root.bar.fontFamily : Style.font.family
               font.pixelSize: Style.font.body
               font.bold: true
               opacity: root.muted ? 0.6 : 1.0
 
-              Behavior on color { ColorAnimation { duration: 140 } }
+              Behavior on color { ColorAnimation { duration: Style.duration(140) } }
             }
           }
 
@@ -1955,7 +1626,7 @@ BarWidget {
                     var v = root.muted ? 0 : Math.max(0, Math.min(1, root.volume))
                     return v < 0.01 ? 0 : v
                   }
-                  readonly property color liquidColor: root.visualizerColor || Color.accent
+                  readonly property color liquidColor: root.visualizerColor || Commons.Color.accent
 
                   // The surface is drawn from a smoothed level, so volume
                   // changes pour into place instead of jumping.
@@ -1963,7 +1634,7 @@ BarWidget {
 
                   Behavior on drawnLevel {
                     enabled: !liquidMouse.draggingVolume
-                    NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic }
                   }
 
                   // Idle ripple phase, plus a short-lived "slosh" that swells
@@ -2004,7 +1675,7 @@ BarWidget {
                     radius: width / 2
                     color: liquidMouse.containsMouse ? Util.alpha(popup.fg, 0.14) : Util.alpha(popup.fg, 0.08)
 
-                    Behavior on color { ColorAnimation { duration: 140 } }
+                    Behavior on color { ColorAnimation { duration: Style.duration(140) } }
                   }
 
                   // The liquid itself: a canvas so the wave surface can be
@@ -2131,7 +1802,7 @@ BarWidget {
       }
 
       PanelSeparator {
-        foreground: root.bar ? root.bar.foreground : Color.foreground
+        foreground: root.bar ? root.bar.foreground : Commons.Color.foreground
       }
 
       // Source / Player Switcher Section
@@ -2144,7 +1815,7 @@ BarWidget {
           visible: root.sourcePlayers.length === 0
           text: "No active media players found."
           textFormat: Text.PlainText
-          color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.6)
+          color: Qt.darker(root.bar ? root.bar.foreground : Commons.Color.foreground, 1.6)
           font.family: root.bar ? root.bar.fontFamily : Style.font.family
           font.pixelSize: Style.font.bodySmall
           anchors.horizontalCenter: parent.horizontalCenter
@@ -2178,7 +1849,7 @@ BarWidget {
               // every other source sits desaturated grey, brightening to
               // full grey on hover.
               opacity: selected ? 1.0 : (sourceRow.hovered ? 1.0 : 0.9)
-              Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+              Behavior on opacity { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
 
               readonly property var player: modelData
               readonly property bool selected: root.activePlayer && player
@@ -2198,8 +1869,8 @@ BarWidget {
                 // colour (or accent) even when not the active one, then
                 // settles back to grey.
                 if (brand && (selected || hovered)) return brand
-                if (selected) return Color.accent
-                var fg = root.bar ? root.bar.foreground : Color.foreground
+                if (selected) return Commons.Color.accent
+                var fg = root.bar ? root.bar.foreground : Commons.Color.foreground
                 return Qt.darker(fg, 1.5)
               }
               readonly property string track: {
@@ -2246,7 +1917,7 @@ BarWidget {
                   layer.effect: MultiEffect {
                     saturation: (sourceRow.selected || sourceRow.hovered) ? 0.0 : -1.0
                     Behavior on saturation {
-                      NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
+                      NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
                     }
                   }
                 }
@@ -2258,7 +1929,7 @@ BarWidget {
                   text: sourceRow.icon
                   textFormat: Text.PlainText
                   color: sourceRow.iconColor
-                  Behavior on color { ColorAnimation { duration: 140 } }
+                  Behavior on color { ColorAnimation { duration: Style.duration(140) } }
                   font.family: root.bar ? root.bar.fontFamily : Style.font.family
                   font.pixelSize: Math.max(18, Math.min(Style.font.display, Math.round(sourceRow.iconExtent * 1.15)))
                 }

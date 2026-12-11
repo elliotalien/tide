@@ -4,6 +4,7 @@ import Quickshell.Io
 import Quickshell.Services.Mpris
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "../io.github.elliotalien.tide/MediaModel.js" as MediaModel
 
 BarWidget {
@@ -66,7 +67,7 @@ BarWidget {
     return value > 1000000 ? value / 1000000 : value
   }
   property real trackPosition: 0
-  readonly property color lyricColor: bar ? bar.barForeground : Color.foreground
+  readonly property color lyricColor: bar ? bar.barForeground : Commons.Color.foreground
 
   // Local position estimate, fed by MediaModel.samplePosition: if the raw MPRIS
   // sample stops moving while playback is active, the display keeps advancing on
@@ -105,7 +106,7 @@ BarWidget {
   visible: lyricsOpen
   implicitWidth: lyricsOpen ? Style.space(300) : 0
   implicitHeight: barSize
-  Behavior on implicitWidth { NumberAnimation { duration: 250; easing.type: Easing.OutCubic } }
+  Behavior on implicitWidth { NumberAnimation { duration: Style.duration(250); easing.type: Easing.OutCubic } }
 
   function toggleLyrics() {
     if (!lyricsOpen) noLyricsAutoClose.stop()
@@ -279,6 +280,7 @@ BarWidget {
   }
 
   function applyLyricRecord(record) {
+    var MAX_LYRIC_LINES = 2000
     var synced = String(record.syncedLyrics || "").trim()
     root.lyricLines = []
     root.lyricTimes = []
@@ -289,6 +291,7 @@ BarWidget {
       var timestampPattern = /^\s*\[(\d+):(\d{2})(?:[.:](\d{1,3}))?\]/
       var entries = []
       synced.split(/\r?\n/).forEach(function(line) {
+        if (entries.length >= MAX_LYRIC_LINES) return
         // A line may carry several timestamps ("[00:10.00][00:40.00]chorus").
         // The old parser only read the first tag and kept the second inside the
         // displayed text, so a repeated chorus never highlighted.
@@ -301,9 +304,11 @@ BarWidget {
           rest = rest.substring(match[0].length)
           match = rest.match(timestampPattern)
         }
-        var text = rest.trim()
+        var text = MediaModel.capText(rest.trim(), 512)
         if (times.length === 0 || !text) return
-        for (var i = 0; i < times.length; i++) entries.push({ time: times[i], text: text })
+        for (var i = 0; i < times.length && entries.length < MAX_LYRIC_LINES; i++) {
+          entries.push({ time: times[i], text: text })
+        }
       })
       // The parallel arrays must stay in time order: updateLyricIndex stops at
       // the first timestamp past the playhead, so an out-of-order repeat would
@@ -316,7 +321,12 @@ BarWidget {
     }
     if (root.lyricLines.length === 0) {
       var plain = String(record.plainLyrics || "").trim()
-      root.lyricLines = plain ? plain.split(/\r?\n/).filter(function(line) { return line.trim() !== "" }) : []
+      root.lyricLines = plain
+        ? plain.split(/\r?\n/)
+            .map(function(line) { return MediaModel.capText(line.trim(), 512) })
+            .filter(function(line) { return line !== "" })
+            .slice(0, MAX_LYRIC_LINES)
+        : []
     }
     root.lyricsStatus = root.lyricLines.length > 0 ? "" : "Lyrics are unavailable for this track."
     if (root.lyricLines.length === 0) noLyricsAutoClose.restart()
@@ -368,12 +378,13 @@ BarWidget {
     root.beginExactLookup()
   }
 
+  readonly property string lyricsTrackKey: root.artist + "\n" + root.title
+
   onLyricsOpenChanged: {
     if (lyricsOpen) loadLyrics(false)
     reportLyricsState()
   }
-  onTitleChanged: if (lyricsOpen) loadLyrics(true)
-  onArtistChanged: if (lyricsOpen) loadLyrics(true)
+  onLyricsTrackKeyChanged: if (lyricsOpen) loadLyrics(true)
 
   function updateLyricIndex() {
     if (lyricLines.length === 0) return
@@ -500,7 +511,7 @@ BarWidget {
     return words.map(function(word, index) {
       var safeWord = String(word).replace(/&/g, "&amp;").replace(/</g, "&lt;")
         .replace(/>/g, "&gt;").replace(/\"/g, "&quot;")
-      var color = index < completed ? Util.alpha(Color.accent, 0.3) : Color.accent
+      var color = index < completed ? Util.alpha(Commons.Color.accent, 0.3) : Commons.Color.accent
       return "<font color=\"" + color + "\">" + safeWord + "</font>"
     }).join(" ")
   }
@@ -517,8 +528,8 @@ BarWidget {
       visible: root.lyricsStatus === "" && root.currentLyricIndex >= 0
       opacity: visible ? 1 : 0
       scale: visible ? 1 : 0.96
-      Behavior on opacity { NumberAnimation { duration: 260; easing.type: Easing.InOutQuad } }
-      Behavior on scale { NumberAnimation { duration: 260; easing.type: Easing.InOutQuad } }
+      Behavior on opacity { NumberAnimation { duration: Style.duration(260); easing.type: Easing.InOutQuad } }
+      Behavior on scale { NumberAnimation { duration: Style.duration(260); easing.type: Easing.InOutQuad } }
 
       Text {
         id: lyricText
@@ -539,23 +550,26 @@ BarWidget {
 
       SequentialAnimation {
         id: lyricScroll
-        running: root.lyricsOpen && lyricText.width > lyricViewport.width
+        running: root.lyricsOpen && root.visible && !root.underFullscreen && !Style.reduceMotion
+          && (!root.bar || (!root.bar.barHidden && !root.bar.sessionLocked))
+          && lyricText.width > lyricViewport.width
         loops: Animation.Infinite
+        onRunningChanged: if (!running) lyricText.x = 0
 
-        PauseAnimation { duration: 1100 }
+        PauseAnimation { duration: Style.duration(1100) }
         NumberAnimation {
           target: lyricText
           property: "x"
           to: -(lyricText.width - lyricViewport.width)
-          duration: Math.max(1800, (lyricText.width - lyricViewport.width) * 28)
+          duration: Style.duration(Math.max(1800, (lyricText.width - lyricViewport.width) * 28))
           easing.type: Easing.Linear
         }
-        PauseAnimation { duration: 800 }
+        PauseAnimation { duration: Style.duration(800) }
         NumberAnimation {
           target: lyricText
           property: "x"
           to: 0
-          duration: 450
+          duration: Style.duration(450)
           easing.type: Easing.OutQuad
         }
       }
@@ -564,6 +578,7 @@ BarWidget {
     Text {
       anchors.fill: parent
       visible: root.lyricsStatus !== ""
+      textFormat: Text.PlainText
       // No lyrics: show the track's own text instead of the error message;
       // the auto-close timer folds the bar away a beat later.
       text: root.lyricsStatus.indexOf("unavailable") !== -1

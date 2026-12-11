@@ -157,12 +157,6 @@ var APP_FAMILY_MAP = {
   "brave": ["brave", "brave-browser", "chromium"],
   "spotify": ["spotify", "spotify-launcher", "spotify-client"],
   "mpv": ["mpv", "mpv-mpris", "celluloid"],
-  // Stremio's desktop player is an mpv frontend: MPRIS identifies it as
-  // com.stremio.Stremio, while its PipeWire stream announces application.name
-  // "mpv" (owned by the Stremio client, not the mpv binary). Without this
-  // alias the stream never matches the player, so the peak monitor finds no
-  // candidates and the visualizer falls back to a flat full-level pulse.
-  "stremio": ["stremio", "mpv"],
   "vlc": ["vlc"]
 }
 
@@ -214,7 +208,7 @@ function playerHasPlaybackStream(player, playbackStreams) {
     var sKey = streamLabelKey(sLabel)
     if (!sKey) continue
 
-    if (sKey === pKey || sKey.indexOf(pKey) !== -1 || pKey.indexOf(sKey) !== -1) return true
+    if (pKey && (sKey === pKey || sKey.indexOf(pKey) !== -1 || pKey.indexOf(sKey) !== -1)) return true
     if (areAppsInSameFamily(pLabel, sLabel) || areAppsInSameFamily(pDbus, sLabel)) return true
 
     var p = nodeProps(sNode)
@@ -238,7 +232,7 @@ function streamMatchesPlayer(player, sNode) {
   var p = nodeProps(sNode)
   var binary = String(p["application.process.binary"] || "")
 
-  return (sKey && (sKey === pKey || sKey.indexOf(pKey) !== -1 || pKey.indexOf(sKey) !== -1))
+  return (pKey && sKey && (sKey === pKey || sKey.indexOf(pKey) !== -1 || pKey.indexOf(sKey) !== -1))
     || areAppsInSameFamily(pLabel, sLabel)
     || areAppsInSameFamily(pDbus, sLabel)
     || (binary && (areAppsInSameFamily(pLabel, binary) || areAppsInSameFamily(pDbus, binary)))
@@ -504,8 +498,6 @@ var ALLOWED_HTTPS_CDN_DOMAINS = [
   // SoundCloud
   "i1.sndcdn.com",
   "a1.sndcdn.com",
-  // Stremio / Cinemeta artwork
-  "images.metahub.space",
   // Bandcamp
   "f4.bcbits.com",
   // Last.fm
@@ -684,17 +676,6 @@ function sanitizeArtUrl(rawUrl) {
   return ""
 }
 
-// Stremio reports Metahub *logos* over MPRIS: transparent title treatments
-// built for wide backdrops. The player popup's cover is square, so it crops
-// them to an almost empty centre. The same IMDb id also has a proper Metahub
-// poster; swap to that for a real cover on movies and series.
-function preferMetahubPoster(urlString) {
-  if (typeof urlString !== "string") return urlString
-  var match = urlString.match(/^https:\/\/images\.metahub\.space\/(?:logo|background)\/(?:small|medium|large)\/(tt\d+)\/img(?:[?#].*)?$/)
-  if (!match) return urlString
-  return "https://images.metahub.space/poster/medium/" + match[1] + "/img"
-}
-
 // Robust artwork extraction with YouTube thumbnail fallback and scheme/destination validation
 function extractArtUrl(player) {
   if (!player) return ""
@@ -702,18 +683,18 @@ function extractArtUrl(player) {
   var candidate = ""
   if (player.trackArtUrl) {
     candidate = sanitizeArtUrl(player.trackArtUrl)
-    if (candidate) return preferMetahubPoster(candidate)
+    if (candidate) return candidate
   }
 
   var meta = player.metadata || {}
   if (meta["mpris:artUrl"]) {
     candidate = sanitizeArtUrl(meta["mpris:artUrl"])
-    if (candidate) return preferMetahubPoster(candidate)
+    if (candidate) return candidate
   }
 
   if (meta["xesam:artUrl"]) {
     candidate = sanitizeArtUrl(meta["xesam:artUrl"])
-    if (candidate) return preferMetahubPoster(candidate)
+    if (candidate) return candidate
   }
 
   var url = capText(meta["xesam:url"] || player.url, MAX_URL_LENGTH)
@@ -768,7 +749,7 @@ function detectPlatform(player) {
 
   // 6. Movie streaming sites (FMovies, Dulo TV, Netflix, Crunchyroll)
   if (rawTitle.indexOf("fmovies") !== -1 || url.indexOf("fmovies") !== -1) return { name: "FMovies", icon: "󰐹" }
-  if (rawTitle.indexOf("dulo.gd") !== -1 || rawTitle.indexOf("dulo tv") !== -1 || rawTitle.indexOf("dulo") !== -1 || url.indexOf("dulo") !== -1) return { name: "Dulo TV", icon: "󰐹" }
+  if (rawTitle.indexOf("dulo.gd") !== -1 || rawTitle.indexOf("dulo tv") !== -1 || url.indexOf("dulo.gd") !== -1 || url.indexOf("dulotv") !== -1) return { name: "Dulo TV", icon: "󰐹" }
   if (url.indexOf("crunchyroll.com") !== -1 || rawTitle.indexOf("crunchyroll") !== -1) return { name: "Crunchyroll", icon: "󰚩" }
   if (url.indexOf("netflix.com") !== -1 || rawTitle.indexOf("netflix") !== -1) return { name: "Netflix", icon: "󰝆" }
 
@@ -939,7 +920,7 @@ function lyricsQueryCandidates(title) {
 function normalizeArtistName(value) {
   var s = String(value || "").toLowerCase()
   try { s = s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "") } catch (e) {}
-  return s.replace(/[^a-z0-9\u00c0-\u024f\u0400-\u04ff\u4e00-\u9fff]+/g, "")
+  return s.replace(/[^a-z0-9\u00c0-\u024f\u0370-\u05ff\u0600-\u06ff\u0900-\u0eff\u1100-\u11ff\u3040-\u318f\u4e00-\u9fff\uac00-\ud7af]+/g, "")
 }
 
 function artistNamesMatch(a, b) {
@@ -974,6 +955,7 @@ if (typeof module !== "undefined") {
     playerCanonicalKey: playerCanonicalKey,
     trackSignature: trackSignature,
     trackChanged: trackChanged,
+    capText: capText,
     sanitizeText: sanitizeText,
     cleanTitle: cleanTitle,
     cleanArtist: cleanArtist,

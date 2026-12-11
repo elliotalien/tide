@@ -325,12 +325,15 @@ Item {
 
   readonly property string album: activePlayer && activePlayer.trackAlbum ? MediaModel.cleanAlbum(activePlayer.trackAlbum) : (activePlayer && activePlayer.metadata && activePlayer.metadata["xesam:album"] ? MediaModel.cleanAlbum(activePlayer.metadata["xesam:album"]) : "")
   property string verifiedArtUrl: ""
+  property int artGeneration: 0
+  property int artFetchGeneration: 0
   readonly property string rawCandidateArtUrl: activePlayer ? MediaModel.extractArtUrl(activePlayer) : ""
   readonly property string artUrl: verifiedArtUrl
   readonly property string artworkCachePath: (Quickshell.env("XDG_CACHE_HOME") || (Quickshell.env("HOME") + "/.cache")) + "/omarchy/tide/artwork.cache"
 
   onRawCandidateArtUrlChanged: {
     var raw = root.rawCandidateArtUrl
+    root.artGeneration++
     if (!raw) {
       artFetchProc.running = false
       root.verifiedArtUrl = ""
@@ -352,12 +355,14 @@ Item {
       raw,
       root.artworkCachePath
     ]
+    root.artFetchGeneration = root.artGeneration
     artFetchProc.running = true
   }
 
   Process {
     id: artFetchProc
     onExited: function(exitCode) {
+      if (root.artFetchGeneration !== root.artGeneration) return
       if (exitCode === 0) {
         root.verifiedArtUrl = "file://" + root.artworkCachePath + "?t=" + Date.now()
       } else {
@@ -708,9 +713,9 @@ Item {
     var player = playerForKey(key)
     if (!player || !hasMetadata(player)) return false
 
-    // Switching sources hands playback over: pause whatever is currently
-    // playing (any other source) so two players never run at once. The
-    // target keeps its own state - if it was paused it stays paused.
+    // Switching sources hands playback over: pause whatever else is currently
+    // playing so two players never run at once, then start the chosen source
+    // if it can play.
     var targetKey = playerCanonicalKey(player)
     var playing = []
     for (var i = 0; i < players.length; i++) {

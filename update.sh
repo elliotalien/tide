@@ -73,17 +73,25 @@ cleanup_plugin_tmp_files() {
 trap cleanup_plugin_tmp_files EXIT
 
 install_plugin_file() {
-    local src="$1" name="$2" tmp
-    tmp=$(mktemp -p "${TARGET_DIR}" ".${name}.XXXXXX")
+    local src="$1" name="$2" dest="${TARGET_DIR}/${name}" dest_dir tmp
+    if [ ! -L "${dest}" ] && [ "${src}" -ef "${dest}" ]; then
+        return 0
+    fi
+    dest_dir="$(dirname "${dest}")"
+    mkdir -p "${dest_dir}"
+    tmp=$(mktemp -p "${dest_dir}" ".$(basename "${name}").XXXXXX")
     PLUGIN_TMP_FILES+=("${tmp}")
     cp -f "${src}" "${tmp}"
     chmod --reference="${src}" "${tmp}"
-    mv -f "${tmp}" "${TARGET_DIR}/${name}"
+    mv -f "${tmp}" "${dest}"
 }
 install_plugin_file "${SCRIPT_DIR}/BarWidget.qml" "BarWidget.qml"
 install_plugin_file "${SCRIPT_DIR}/Service.qml" "Service.qml"
 install_plugin_file "${SCRIPT_DIR}/MediaModel.js" "MediaModel.js"
 install_plugin_file "${SCRIPT_DIR}/manifest.json" "manifest.json"
+install_plugin_file "${SCRIPT_DIR}/lyrics-mic.svg" "lyrics-mic.svg"
+install_plugin_file "${SCRIPT_DIR}/uninstall.sh" "uninstall.sh"
+install_plugin_file "${SCRIPT_DIR}/scripts/configure_bar.py" "scripts/configure_bar.py"
 
 echo -e "${BLUE}==>${NC} Plugin files synchronized to: ${TARGET_DIR}"
 
@@ -137,6 +145,7 @@ BIN_DIR="${HOME}/.local/bin"
 if [ -f "${SCRIPT_DIR}/bin/omarchy-flow" ]; then
     mkdir -p "${BIN_DIR}"
     helper_tmp=$(mktemp -p "${BIN_DIR}" ".omarchy-flow.XXXXXX")
+    PLUGIN_TMP_FILES+=("${helper_tmp}")
     cp -f "${SCRIPT_DIR}/bin/omarchy-flow" "${helper_tmp}"
     chmod 0755 "${helper_tmp}"
     mv -f "${helper_tmp}" "${BIN_DIR}/omarchy-flow"

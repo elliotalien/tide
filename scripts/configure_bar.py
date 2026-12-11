@@ -123,6 +123,9 @@ def _atomic_write_json(path, data, mode=None):
         raise
 
 
+BAR_SECTIONS = ("left", "centerBegin", "center", "centerEnd", "tray", "right")
+
+
 def _default_config(anchor_id):
     return {
         "version": 1,
@@ -195,14 +198,14 @@ def enable(plugin_id, lyrics_plugin_id, stock_plugin_id, section, anchor_id, con
     # without preservation - only the plugin id's own settings survive.
     preserved_entry = None
     preserved_lyrics_entry = None
-    # Remember where an already-installed widget actually sits, so re-running
-    # install/update never relocates it. Without this the update path stripped
-    # the entries from every section (including a user's `center` layout) and
-    # re-inserted them into BAR_SECTION, silently moving both widgets to the
-    # far left on every update.
+    # Remember where already-installed widgets actually sit, so re-running
+    # install/update never relocates either Tide or Tide Lyrics.
     preserved_section = None
     preserved_index = None
-    for sec in ["left", "center", "right"]:
+    preserved_lyrics_section = None
+    preserved_lyrics_index = None
+    lyrics_after_tide = False
+    for sec in BAR_SECTIONS:
         if sec in layout and isinstance(layout[sec], list):
             kept = []
             for item in layout[sec]:
@@ -213,6 +216,9 @@ def enable(plugin_id, lyrics_plugin_id, stock_plugin_id, section, anchor_id, con
                         preserved_index = len(kept)
                     elif item.get("id") == lyrics_plugin_id:
                         preserved_lyrics_entry = dict(item)
+                        preserved_lyrics_section = sec
+                        preserved_lyrics_index = len(kept)
+                        lyrics_after_tide = (preserved_section == sec and preserved_entry is not None)
                     continue
                 kept.append(item)
             layout[sec] = kept
@@ -237,11 +243,16 @@ def enable(plugin_id, lyrics_plugin_id, stock_plugin_id, section, anchor_id, con
         if not inserted:
             target.append(entry)
 
-    # Keep lyrics as an independently positionable companion widget while
-    # placing it beside Music Flow by default.
+    # Keep lyrics as an independently positionable companion widget: preserve
+    # its own section/slot if already placed, otherwise place it beside Tide.
     lyrics_entry = preserved_lyrics_entry if preserved_lyrics_entry is not None else {"id": lyrics_plugin_id}
     lyrics_entry["id"] = lyrics_plugin_id
-    target.insert(target.index(entry) + 1, lyrics_entry)
+    if preserved_lyrics_section is not None:
+        lyrics_target = layout.setdefault(preserved_lyrics_section, [])
+        insert_at = preserved_lyrics_index + (1 if preserved_lyrics_section == preserved_section and lyrics_after_tide else 0)
+        lyrics_target.insert(min(insert_at, len(lyrics_target)), lyrics_entry)
+    else:
+        target.insert(target.index(entry) + 1, lyrics_entry)
 
     # 4. Disable the stock media plugin to prevent duplicate service collision
     disabled = config.setdefault("disabledPlugins", [])
@@ -270,7 +281,7 @@ def disable(plugin_id, lyrics_plugin_id, stock_plugin_id, section, anchor_id, co
     config, existing_mode = _read_json_no_follow(config_path)
 
     layout = config.get("bar", {}).get("layout", {})
-    for sec in ["left", "center", "right"]:
+    for sec in BAR_SECTIONS:
         if sec in layout and isinstance(layout[sec], list):
             layout[sec] = [item for item in layout[sec] if not (isinstance(item, dict) and item.get("id") in [plugin_id, lyrics_plugin_id, "custom.lyrics"])]
 
@@ -278,8 +289,13 @@ def disable(plugin_id, lyrics_plugin_id, stock_plugin_id, section, anchor_id, co
     # layout, not from disabledPlugins - so removing Tide without
     # putting the stock widget back would leave the user with no media
     # widget at all, despite disabledPlugins being cleared.
+    has_stock = any(
+        isinstance(item, dict) and item.get("id") == stock_plugin_id
+        for sec in BAR_SECTIONS
+        for item in (layout.get(sec) if isinstance(layout.get(sec), list) else [])
+    )
     target = layout.setdefault(section, [])
-    if not any(isinstance(item, dict) and item.get("id") == stock_plugin_id for item in target):
+    if not has_stock:
         inserted = False
         for i, item in enumerate(target):
             if isinstance(item, dict) and item.get("id") == anchor_id:

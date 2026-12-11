@@ -12,7 +12,7 @@
 
 set -u
 
-QS_BIN=(qs -p /usr/share/omarchy/shell)
+QS_BIN=(qs -p "${OMARCHY_PATH:-/usr/share/omarchy}/shell")
 
 usage() {
     cat <<'EOF'
@@ -58,8 +58,13 @@ case "$cmd" in
         usage
         ;;
     get)
-        call getMode
-        echo
+        out=$(call getMode)
+        if [ -n "$out" ]; then
+            printf '%s\n' "$out"
+        else
+            echo "omarchy-flow: shell not running" >&2
+            exit 1
+        fi
         ;;
     text)
         if [ "$#" -ge 2 ]; then
@@ -68,11 +73,12 @@ case "$cmd" in
                 echo "showText -> $2"
                 status
             else
-                echo "omarchy-flow: $out (expected on or off)" >&2
+                echo "omarchy-flow: ${out:-shell not running} (expected on or off)" >&2
                 exit 1
             fi
         else
-            printf 'showText: %s\n' "$(call getShowText)"
+            out=$(call getShowText)
+            printf 'showText: %s\n' "${out:-<shell not running>}"
         fi
         ;;
     wave|bars|dots|particles|sparks|pulse)
@@ -82,7 +88,7 @@ case "$cmd" in
             echo "visualizerMode -> $resolved"
             status
         else
-            echo "omarchy-flow: $out" >&2
+            echo "omarchy-flow: ${out:-shell not running}" >&2
             exit 1
         fi
         ;;

@@ -59,7 +59,7 @@ The installer validates both manifests, places **Tide** and **Tide Lyrics** in y
 
 What it does, in order:
 
-1. Moves both plugin folders to hidden, timestamped siblings (`.io.github.elliotalien.tide.bak.<epoch>`) instead of deleting them — your edits and git history survive.
+1. Moves both plugin folders to hidden, timestamped siblings (`.io.github.elliotalien.tide.bak.<timestamp>`) instead of deleting them — your edits and git history survive.
 2. Removes `~/.local/bin/omarchy-flow`, but only if that file is Tide's helper.
 3. Removes both widgets from the bar, re-adds the stock `omarchy.media` widget, and re-enables it in `disabledPlugins`. It also drops Tide's dangling `cloneSourceRestores` entry.
 4. Restarts the shell.
@@ -102,7 +102,7 @@ io.github.elliotalien.tide/
 ├── bin/omarchy-flow       terminal helper for changing the visualizer
 ├── lyrics-mic.svg         lyrics button glyph
 ├── install.sh             installer, also drops the lyrics companion
-├── update.sh              in-place update for git installs
+├── update.sh              syncs local checkout changes into ~/.config/omarchy/plugins/
 ├── uninstall.sh           removes both plugins and restores the stock widget
 ├── scripts/configure_bar.py   shared shell.json layout editor
 └── companions/synced-lyrics/  Tide Lyrics widget + manifest template
