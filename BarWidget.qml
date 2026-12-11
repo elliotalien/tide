@@ -398,6 +398,12 @@ BarWidget {
     ? mediaService.audioBands : [0, 0, 0, 0, 0, 0, 0, 0]
   readonly property bool hasLiveAudioLevel: Boolean(mediaService && mediaService.hasLiveAudioLevel)
   readonly property bool hasAudioSpectrum: Boolean(mediaService && mediaService.hasAudioSpectrum)
+  readonly property real effectiveVolume: {
+    if (!mediaService || mediaService.effectiveVolume === undefined) return 1.0
+    var v = Number(mediaService.effectiveVolume)
+    return isFinite(v) ? Math.max(0, Math.min(1, v)) : 1.0
+  }
+  readonly property real volumeScale: effectiveVolume > 0 ? Math.pow(effectiveVolume, 0.85) : 0
 
   // Fast-attack / smooth-decay envelopes updated at display refresh rate inside
   // phaseDriver so drum transients snap up immediately (~35ms) and decay
@@ -1096,23 +1102,26 @@ BarWidget {
           var tLvl = 0, tBass = 0, tMid = 0, tTreble = 0, tBeat = 0
           var tBands = [0, 0, 0, 0, 0, 0, 0, 0]
 
-          if (root.isPlaying && root.hasLiveAudioLevel) {
-            tLvl = root.liveAudioLevel
+          var volScale = root.volumeScale
+          if (root.isPlaying && root.hasLiveAudioLevel && volScale > 0) {
+            tLvl = root.liveAudioLevel * volScale
             if (root.hasAudioSpectrum) {
-              tBass = root.liveAudioBass
-              tMid = root.liveAudioMid
-              tTreble = root.liveAudioTreble
-              tBeat = root.liveAudioBeat
-              tBands = root.liveAudioBands
+              tBass = root.liveAudioBass * volScale
+              tMid = root.liveAudioMid * volScale
+              tTreble = root.liveAudioTreble * volScale
+              tBeat = root.liveAudioBeat * volScale
+              var srcBands = root.liveAudioBands
+              for (var si = 0; si < 8; si++) tBands[si] = (srcBands[si] || 0) * volScale
             } else {
               // Scalar peak fallback (e.g. Bluetooth): derive real onset punch
               // from liveAudioLevel vs its slow average without faking motion.
               var avgAlpha = 1.0 - Math.exp(-frameTime * 3.5)
-              root.scalarLevelAvg = root.scalarLevelAvg + (tLvl - root.scalarLevelAvg) * avgAlpha
-              tBeat = Math.max(0, Math.min(1, (tLvl - root.scalarLevelAvg * 1.08) * 3.2))
-              tBass = Math.min(1, tLvl * 0.9 + tBeat * 0.4)
-              tMid = tLvl * 0.85
-              tTreble = tLvl * 0.65
+              root.scalarLevelAvg = root.scalarLevelAvg + (root.liveAudioLevel - root.scalarLevelAvg) * avgAlpha
+              var rawBeat = Math.max(0, Math.min(1, (root.liveAudioLevel - root.scalarLevelAvg * 1.08) * 3.2))
+              tBeat = rawBeat * volScale
+              tBass = Math.min(1, root.liveAudioLevel * 0.9 + rawBeat * 0.4) * volScale
+              tMid = root.liveAudioLevel * 0.85 * volScale
+              tTreble = root.liveAudioLevel * 0.65 * volScale
               for (var bi = 0; bi < 8; bi++) {
                 var shape = 0.7 + 0.3 * Math.sin(waveCanvas.phase * 1.4 + bi * 0.8)
                 tBands[bi] = Math.min(1, (bi < 2 ? tBass : (bi < 5 ? tMid : tTreble)) * shape)

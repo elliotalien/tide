@@ -169,6 +169,15 @@ Item {
   // never used while audio is going out over Bluetooth. The pipewire sink name
   // (e.g. "bluez_output.88_C9_E8_...") is the reliable signal.
   readonly property var audioSink: Pipewire.defaultAudioSink
+  readonly property real sinkVolume: (audioSink && audioSink.audio && isFinite(audioSink.audio.volume))
+    ? Math.max(0, Math.min(1.5, audioSink.audio.volume)) : 1.0
+  readonly property bool sinkMuted: Boolean(audioSink && audioSink.audio && audioSink.audio.muted)
+  readonly property real effectiveVolume: {
+    if (sinkMuted || (hasVolumeControl && muted)) return 0
+    var s = Math.max(0, Math.min(1, sinkVolume))
+    var a = hasVolumeControl ? Math.max(0, Math.min(1, volume)) : 1.0
+    return Math.max(0, Math.min(1, s * a))
+  }
   readonly property string audioSinkName: {
     var sink = root.audioSink
     if (!sink) return ""
@@ -907,6 +916,7 @@ Item {
   }
 
   PwObjectTracker { objects: root.playbackStreams }
+  PwObjectTracker { objects: root.audioSink ? [root.audioSink] : [] }
 
   function statusJson() {
     var p = selectActivePlayer()
@@ -950,6 +960,9 @@ Item {
       hasVolumeControl: root.hasVolumeControl,
       volume: root.volume,
       muted: root.muted,
+      sinkVolume: root.sinkVolume,
+      sinkMuted: root.sinkMuted,
+      effectiveVolume: root.effectiveVolume,
       canGoNext: p ? !!p.canGoNext : false,
       canGoPrevious: p ? !!p.canGoPrevious : false,
       canTogglePlaying: p ? (!!p.canTogglePlaying || !!p.canPlay || !!p.canPause) : false,
