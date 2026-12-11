@@ -70,14 +70,18 @@ Item {
   property var preferredStreamNode: null
   property bool activeStreamPlaying: false
 
-  // Always pick the loudest active unmuted non-MPRIS stream so a quiet or
-  // muted stream cannot steal focus from an actively playing app.
+  // Always pick the loudest active unmuted, uncorked non-MPRIS stream so a
+  // paused, quiet, or muted stream cannot steal focus from an actively playing app.
   function refreshLoudestUnmatchedStream() {
     var bestNode = null
     var bestPeak = 0.002
     for (var i = 0; i < unmatchedMonitors.count; i++) {
       var obj = unmatchedMonitors.objectAt(i)
-      if (obj && obj.node && !(obj.node.audio && obj.node.audio.muted) && obj.peak > bestPeak) {
+      if (!obj || !obj.node) continue
+      if (obj.node.audio && obj.node.audio.muted) continue
+      var props = MediaModel.nodeProps(obj.node)
+      if (props["pulse.corked"] === "true" || props["pulse.corked"] === true) continue
+      if (obj.peak > bestPeak) {
         bestPeak = obj.peak
         bestNode = obj.node
       }
@@ -208,10 +212,111 @@ Item {
     return true
   }
 
+  Process {
+    id: streamKeyProc
+  }
+
+  // Sends a real media key (XF86AudioPlay/Next/Prev) directly to a non-MPRIS
+  // app's Hyprland window (resolved generically via PipeWire PID/client/class
+  // without stealing focus or faking pause with mute).
+  function sendWindowMediaKey(node, action) {
+    if (!node) return false
+    var key = ""
+    if (action === "playPause" || action === "play" || action === "pause") key = "XF86AudioPlay"
+    else if (action === "next") key = "XF86AudioNext"
+    else if (action === "previous") key = "XF86AudioPrev"
+    else return false
+
+    var props = MediaModel.nodeProps(node)
+    var pid = String(props["application.process.id"] || "").trim()
+    var clientId = String(props["client.id"] || "").trim()
+    var binary = String(props["application.process.binary"] || "").trim()
+    var appName = String(props["application.name"] || node.description || "").trim()
+    var mediaName = String(props["media.name"] || "").trim()
+
+    streamKeyProc.running = false
+    streamKeyProc.command = [
+      "python3", "-c",
+      "import json, re, subprocess, sys\n"
+      + "key, pid_s, cid_s, binary, app_name, media_name = sys.argv[1:7]\n"
+      + "if key not in ('XF86AudioPlay', 'XF86AudioPause', 'XF86AudioNext', 'XF86AudioPrev'):\n"
+      + "    sys.exit(1)\n"
+      + "def norm(s):\n"
+      + "    return re.sub(r'[^a-z0-9]+', '', (s or '').lower())\n"
+      + "def ancestors(p):\n"
+      + "    out = set()\n"
+      + "    cur = p\n"
+      + "    for _ in range(4):\n"
+      + "        if not cur or cur <= 1 or cur in out: break\n"
+      + "        out.add(cur)\n"
+      + "        try:\n"
+      + "            stat = open(f'/proc/{cur}/stat').read()\n"
+      + "            cur = int(stat[stat.rfind(')') + 2:].split()[1])\n"
+      + "        except Exception:\n"
+      + "            break\n"
+      + "    return out\n"
+      + "pid = int(pid_s) if pid_s.isdigit() else 0\n"
+      + "if not pid and cid_s.isdigit():\n"
+      + "    try:\n"
+      + "        cid = int(cid_s)\n"
+      + "        dump = json.loads(subprocess.check_output(['pw-dump'], stderr=subprocess.DEVNULL))\n"
+      + "        for o in dump:\n"
+      + "            if o.get('id') == cid and o.get('type') == 'PipeWire:Interface:Client':\n"
+      + "                p = o.get('info', {}).get('props', {}).get('application.process.id')\n"
+      + "                if p and str(p).isdigit(): pid = int(p)\n"
+      + "                break\n"
+      + "    except Exception:\n"
+      + "        pass\n"
+      + "try:\n"
+      + "    clients = json.loads(subprocess.check_output(['hyprctl', 'clients', '-j'], stderr=subprocess.DEVNULL))\n"
+      + "except Exception:\n"
+      + "    sys.exit(1)\n"
+      + "hints = [norm(x) for x in (binary, app_name) if len(norm(x)) >= 2]\n"
+      + "m_norm = norm(media_name)\n"
+      + "pid_anc = ancestors(pid)\n"
+      + "best_addr, best_score = '', -1\n"
+      + "for c in clients:\n"
+      + "    addr = str(c.get('address') or '')\n"
+      + "    if not re.fullmatch(r'0x[0-9a-fA-F]+', addr): continue\n"
+      + "    wpid = int(c.get('pid') or 0)\n"
+      + "    score = 0\n"
+      + "    if pid and wpid == pid:\n"
+      + "        score = 100\n"
+      + "    elif pid and (wpid in pid_anc or pid in ancestors(wpid)):\n"
+      + "        score = 80\n"
+      + "    else:\n"
+      + "        wkeys = [norm(c.get('class')), norm(c.get('initialClass'))]\n"
+      + "        for h in hints:\n"
+      + "            for wk in wkeys:\n"
+      + "                if not wk: continue\n"
+      + "                if h == wk: score = max(score, 60)\n"
+      + "                elif len(h) >= 3 and len(wk) >= 3 and (h in wk or wk in h): score = max(score, 40)\n"
+      + "    if score <= 0: continue\n"
+      + "    t_norm = norm(c.get('title'))\n"
+      + "    if m_norm and len(m_norm) >= 4 and t_norm and (m_norm in t_norm or t_norm in m_norm):\n"
+      + "        score += 10\n"
+      + "    if score > best_score:\n"
+      + "        best_score, best_addr = score, addr\n"
+      + "if not best_addr:\n"
+      + "    sys.exit(1)\n"
+      + "lua = (\n"
+      + "    f'for _, w in ipairs(hl.get_windows()) do '\n"
+      + "    f'if tostring(w.address) == \"{best_addr}\" then '\n"
+      + "    f'hl.dispatch(hl.dsp.send_key_state({{ mods = \"\", key = \"{key}\", state = \"down\", window = w }})); '\n"
+      + "    f'hl.timer(function() hl.dispatch(hl.dsp.send_key_state({{ mods = \"\", key = \"{key}\", state = \"up\", window = w }})) end, {{ timeout = 40, type = \"oneshot\" }}); '\n"
+      + "    f'break end end'\n"
+      + ")\n"
+      + "subprocess.run(['hyprctl', 'eval', lua], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n",
+      key, pid, clientId, binary, appName, mediaName
+    ]
+    streamKeyProc.running = true
+    return true
+  }
+
   function toggleSourcePlayPause(isStream, player, streamId) {
     if (isStream) {
       var node = streamNodeForId(streamId)
-      return toggleNodeMute(node)
+      return sendWindowMediaKey(node, "playPause")
     }
     if (!player) return false
     return runAction("playPause", false, playerKey(player))
@@ -1010,18 +1115,14 @@ Item {
 
   function runAction(action, showFeedback, targetKey) {
     // Non-MPRIS PipeWire stream active and no explicit MPRIS target:
-    // map playPause/pause/play to toggling/setting stream mute.
-    if (!targetKey && root.usingStreamFallback && root.activePlayerStream && root.activePlayerStream.audio) {
-      if (action === "playPause") return root.toggleMute()
-      if (action === "pause") {
-        root.activePlayerStream.audio.muted = true
-        unmatchedStreamHoldTimer.stop()
-        root.activeStreamPlaying = false
-        return true
-      }
-      if (action === "play") {
-        root.activePlayerStream.audio.muted = false
-        return true
+    // send real media keys directly to the owning app's Hyprland window
+    // instead of muting the stream.
+    if (!targetKey && root.usingStreamFallback && root.activePlayerStream) {
+      if (action === "pause" && !root.activeStreamPlaying) return true
+      if (action === "play" && root.activeStreamPlaying) return true
+      if (action === "playPause" || action === "pause" || action === "play"
+          || action === "next" || action === "previous") {
+        return root.sendWindowMediaKey(root.activePlayerStream, action)
       }
       return false
     }

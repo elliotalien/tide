@@ -1942,22 +1942,22 @@ BarWidget {
           TransportButton {
             glyph: "󰒮"
             bordered: false
-            enabled: Boolean(root.activePlayer && root.activePlayer.canGoPrevious)
+            enabled: Boolean((root.activePlayer && root.activePlayer.canGoPrevious) || root.usingStreamFallback)
             onActivated: root.runAction("previous", root.activePlayer)
           }
 
           TransportButton {
-            glyph: (root.usingStreamFallback ? !root.muted : root.isPlaying) ? "󰏤" : "󰐊"
+            glyph: root.isPlaying ? "󰏤" : "󰐊"
             primary: true
             enabled: Boolean((root.activePlayer && (root.activePlayer.canTogglePlaying || root.activePlayer.canPlay || root.activePlayer.canPause || root.isPlaying))
-              || (root.usingStreamFallback && root.hasVolumeControl))
+              || root.usingStreamFallback)
             onActivated: root.runAction("playPause", root.activePlayer)
           }
 
           TransportButton {
             glyph: "󰒭"
             bordered: false
-            enabled: Boolean(root.activePlayer && root.activePlayer.canGoNext)
+            enabled: Boolean((root.activePlayer && root.activePlayer.canGoNext) || root.usingStreamFallback)
             onActivated: root.runAction("next", root.activePlayer)
           }
         }
