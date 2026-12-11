@@ -366,6 +366,18 @@ BarWidget {
     return findFallbackActivePlayer()
   }
   readonly property var sourcePlayers: mediaService && mediaService.sourcePlayers && mediaService.sourcePlayers.length > 0 ? mediaService.sourcePlayers : fallbackPlayers
+  readonly property var allSources: {
+    var out = []
+    var mprisList = root.sourcePlayers || []
+    for (var i = 0; i < mprisList.length; i++) {
+      if (mprisList[i]) out.push({ isStream: false, player: mprisList[i] })
+    }
+    var streamList = (mediaService && mediaService.streamSources) ? mediaService.streamSources : []
+    for (var j = 0; j < streamList.length; j++) {
+      if (streamList[j]) out.push(streamList[j])
+    }
+    return out
+  }
   // Prefer mediaService.isPlaying when the service is present: it covers both
   // MPRIS players and any active non-MPRIS PipeWire playback stream.
   readonly property bool isPlaying: {
@@ -1015,20 +1027,20 @@ BarWidget {
     return MediaModel.sourceIcon(player)
   }
 
-  // The real app logo from the icon theme (original, multicolour artwork -
-  // the four-colour Chrome ball, the green Spotify circle, ...) for the
-  // source tiles. Tries the player's desktop entry first, then known icon
-  // names per source. Returns "" when nothing resolves so tiles fall back
-  // to the brand-coloured glyph.
-  function appIconSource(player) {
-    if (!player) return ""
-
-    var entry = String(player.desktopEntry || "").trim()
+  function resolveAppIcon(desktopEntry, displayName) {
+    var candidates = []
+    var entry = String(desktopEntry || "").trim()
     if (entry.length > 0) {
-      var direct = Quickshell.iconPath(entry, true)
-      if (direct.length > 0) return direct
+      candidates.push(entry)
+      candidates.push(entry.toLowerCase())
     }
-
+    var name = String(displayName || "").trim()
+    if (name.length > 0) {
+      var lower = name.toLowerCase()
+      candidates.push(lower)
+      candidates.push(lower.replace(/\s+/g, "-"))
+      candidates.push(lower.replace(/[^a-z0-9]+/g, ""))
+    }
     var guesses = {
       "Spotify": ["spotify"],
       "YouTube": ["youtube", "google-youtube"],
@@ -1036,8 +1048,6 @@ BarWidget {
       "VLC": ["vlc"],
       "Firefox": ["firefox", "firefox-esr"],
       "Chrome": ["google-chrome", "google-chrome-stable", "chromium"],
-      // Brave ships its hicolor icons as "brave-desktop" (see
-      // brave-browser.desktop Icon=); there is no icon named "brave".
       "Brave": ["brave-desktop", "brave-browser", "brave"],
       "Edge": ["microsoft-edge", "microsoft-edge-stable"],
       "SoundCloud": ["soundcloud"],
@@ -1045,12 +1055,30 @@ BarWidget {
       "Discord": ["discord"],
       "MPV": ["mpv", "io.mpv.Mpv"]
     }
-    var names = guesses[MediaModel.sourceName(player)] || []
-    for (var i = 0; i < names.length; i++) {
-      var p = Quickshell.iconPath(names[i], true)
+    var extra = guesses[name] || []
+    for (var g = 0; g < extra.length; g++) candidates.push(extra[g])
+
+    var tried = {}
+    for (var i = 0; i < candidates.length; i++) {
+      var c = candidates[i]
+      if (!c || tried[c]) continue
+      tried[c] = true
+      var p = Quickshell.iconPath(c, true)
       if (p.length > 0) return p
     }
     return ""
+  }
+
+  function appIconSource(player) {
+    if (!player) return ""
+    return resolveAppIcon(player.desktopEntry, MediaModel.sourceName(player))
+  }
+
+  readonly property string activeAppIcon: {
+    if (root.usingStreamFallback && mediaService) {
+      return resolveAppIcon(mediaService.streamDesktopEntry, mediaService.streamSourceName)
+    }
+    return appIconSource(root.activePlayer)
   }
 
   visible: true
@@ -1739,9 +1767,21 @@ BarWidget {
               Behavior on opacity { NumberAnimation { duration: Style.duration(350); easing.type: Easing.InOutQuad } }
             }
 
+            Image {
+              id: heroAppIcon
+              anchors.centerIn: parent
+              width: Style.space(56)
+              height: width
+              fillMode: Image.PreserveAspectFit
+              sourceSize.width: Math.round(width * Screen.devicePixelRatio)
+              sourceSize.height: Math.round(height * Screen.devicePixelRatio)
+              source: artwork.status !== Image.Ready ? root.activeAppIcon : ""
+              visible: artwork.status !== Image.Ready && status === Image.Ready
+            }
+
             Text {
               anchors.centerIn: parent
-              visible: artwork.status !== Image.Ready
+              visible: artwork.status !== Image.Ready && heroAppIcon.status !== Image.Ready
               text: root.hasMedia ? root.sourceIcon(root.activePlayer) : "󰝚"
               textFormat: Text.PlainText
               color: root.sourceBadgeColor(root.activePlayer)
@@ -2222,9 +2262,9 @@ BarWidget {
         width: parent.width
         spacing: Style.space(6)
 
-        // Empty state when no players are active
+        // Empty state when no players or audio streams are active
         Text {
-          visible: root.sourcePlayers.length === 0
+          visible: root.allSources.length === 0
           text: "No active media players found."
           textFormat: Text.PlainText
           color: Qt.darker(root.bar ? root.bar.foreground : Commons.Color.foreground, 1.6)
@@ -2235,15 +2275,11 @@ BarWidget {
           bottomPadding: Style.space(6)
         }
 
-        // Player Source Cards - icon tiles as a single equal-slice row.
+        // Player & Audio App Source Cards - icon tiles as a single equal-slice row.
         Grid {
           id: sourceGrid
           width: parent.width
-          // Grid packs items by row COUNT - its built-in `columns` property -
-          // so pinning it to the source count keeps everything on ONE row no
-          // matter how many players are active; each source still gets an
-          // equal slice of the full width with its logo centred in that slice.
-          columns: Math.max(1, root.sourcePlayers.length)
+          columns: Math.max(1, root.allSources.length)
           columnSpacing: 0
           rowSpacing: Style.space(6)
 
@@ -2251,54 +2287,45 @@ BarWidget {
           readonly property real cardHeight: Math.min(48, cardWidth)
 
           Repeater {
-            model: root.sourcePlayers
+            model: root.allSources
 
             Item {
               id: sourceRow
               required property var modelData
-              // Icon-only source cards: no tile fill, no border, in any
-              // state. The playing source's icon is the one in full colour;
-              // every other source sits desaturated grey, brightening to
-              // full grey on hover.
               opacity: selected ? 1.0 : (sourceRow.hovered ? 1.0 : 0.9)
               Behavior on opacity { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
 
-              readonly property var player: modelData
-              readonly property bool selected: root.activePlayer && player
-                && root.playerCanonicalKey(root.activePlayer) === root.playerCanonicalKey(player)
-              readonly property string name: root.sourceName(player)
-              readonly property string icon: root.sourceIcon(player)
-              readonly property string appIcon: root.appIconSource(player)
-              // Icons shrink with the slice so a long row of sources never
-              // overlaps (28px until the slice gets tight, 16px floor).
+              readonly property bool isStream: Boolean(modelData && modelData.isStream)
+              readonly property var player: isStream ? null : (modelData ? modelData.player : null)
+              readonly property bool selected: isStream
+                ? (root.usingStreamFallback && mediaService && mediaService.activeStreamId === modelData.streamId)
+                : (!root.usingStreamFallback && root.activePlayer && player
+                    && root.playerCanonicalKey(root.activePlayer) === root.playerCanonicalKey(player))
+              readonly property string name: isStream
+                ? String(modelData.name || "Audio")
+                : root.sourceName(player)
+              readonly property string icon: isStream
+                ? String(modelData.icon || "󰝚")
+                : root.sourceIcon(player)
+              readonly property string appIcon: isStream
+                ? root.resolveAppIcon(modelData.desktopEntry, modelData.name)
+                : root.appIconSource(player)
               readonly property real iconExtent: Math.max(16, Math.min(Style.space(28), Math.floor(sourceGrid.cardWidth * 0.62)))
-              // The playing source's glyph keeps its brand colour (Spotify
-              // green, YouTube red, ...). Every other source falls back to a
-              // plain grey glyph - no colour - until it becomes active.
               readonly property color iconColor: {
-                var brand = MediaModel.sourceColor(player)
-                // Hover colour effect: the hovered source flashes its brand
-                // colour (or accent) even when not the active one, then
-                // settles back to grey.
+                var brand = player ? MediaModel.sourceColor(player) : ""
                 if (brand && (selected || hovered)) return brand
                 if (selected) return Commons.Color.accent
                 var fg = root.bar ? root.bar.foreground : Commons.Color.foreground
                 return Qt.darker(fg, 1.5)
               }
               readonly property string track: {
+                if (isStream) return String(modelData.title || modelData.name || "")
                 if (!player) return "Active Player"
                 var t = player.trackTitle || (player.metadata && player.metadata["xesam:title"]) || ""
                 var a = player.trackArtist || (player.metadata && player.metadata["xesam:artist"]) || ""
                 if (t) return MediaModel.cleanTitle(t, a)
                 return MediaModel.sanitizeText(player.identity || "Active Player")
               }
-              readonly property string artistName: {
-                if (!player) return ""
-                var t = player.trackTitle || (player.metadata && player.metadata["xesam:title"]) || ""
-                var a = player.trackArtist || (player.metadata && player.metadata["xesam:artist"]) || ""
-                return MediaModel.cleanArtist(a, t, player)
-              }
-              // Same Repeater-delegate stale-hover issue as the flow-mode buttons above.
               property bool hovered: false
 
               width: sourceGrid.cardWidth
@@ -2308,9 +2335,6 @@ BarWidget {
                 anchors.centerIn: parent
                 spacing: Style.space(10)
 
-                // Real app logo when the icon theme has one (original,
-                // multicolour artwork); otherwise the brand-coloured glyph
-                // below. Row skips invisible items, so exactly one shows.
                 Image {
                   id: sourceRowAppIcon
                   visible: status === Image.Ready
@@ -2321,10 +2345,6 @@ BarWidget {
                   width: sourceRow.iconExtent
                   height: width
 
-                  // Only the playing source keeps its brand colours; the
-                  // others render as grayscale artwork - but hovering any
-                  // restore fades its original colours back in, and leaving
-                  // fades the grey back over it (140ms colour effect).
                   layer.enabled: !sourceRow.selected
                   layer.effect: MultiEffect {
                     saturation: (sourceRow.selected || sourceRow.hovered) ? 0.0 : -1.0
@@ -2334,8 +2354,6 @@ BarWidget {
                   }
                 }
 
-                // Icon-only tile: name, track line and transport glyph are not
-                // rendered; hover shows the details as a tooltip instead.
                 Text {
                   visible: sourceRowAppIcon.status !== Image.Ready
                   text: sourceRow.icon
@@ -2355,13 +2373,20 @@ BarWidget {
                 onEntered: {
                   sourceRow.hovered = true
                   if (root.bar) root.bar.showTooltip(root, sourceRow.name
-                    + (sourceRow.track ? " — " + sourceRow.track : ""))
+                    + (sourceRow.track && sourceRow.track !== sourceRow.name ? " — " + sourceRow.track : ""))
                 }
                 onExited: {
                   sourceRow.hovered = false
                   if (root.bar) root.bar.hideTooltip(root)
                 }
-                onClicked: root.selectPlayer(sourceRow.player)
+                onClicked: {
+                  if (sourceRow.isStream) {
+                    if (mediaService && typeof mediaService.selectStream === "function")
+                      mediaService.selectStream(sourceRow.modelData.streamId)
+                  } else {
+                    root.selectPlayer(sourceRow.player)
+                  }
+                }
               }
             }
           }

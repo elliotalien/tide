@@ -67,6 +67,7 @@ Item {
   }
 
   property var activeStreamNode: null
+  property var preferredStreamNode: null
   property bool activeStreamPlaying: false
 
   // Always pick the loudest active non-MPRIS stream so a quiet background
@@ -95,20 +96,24 @@ Item {
   }
 
   onPlaybackStreamsChanged: {
-    if (!root.activeStreamNode) return
-    var stillAlive = false
+    var activeAlive = false
+    var prefAlive = false
     for (var i = 0; i < playbackStreams.length; i++) {
-      if (playbackStreams[i] === root.activeStreamNode) {
-        stillAlive = true
-        break
-      }
+      if (root.activeStreamNode && playbackStreams[i] === root.activeStreamNode) activeAlive = true
+      if (root.preferredStreamNode && playbackStreams[i] === root.preferredStreamNode) prefAlive = true
     }
-    if (!stillAlive) {
+    if (root.activeStreamNode && !activeAlive) {
       unmatchedStreamHoldTimer.stop()
       root.activeStreamPlaying = false
       root.activeStreamNode = null
     }
+    if (root.preferredStreamNode && !prefAlive) {
+      root.preferredStreamNode = null
+    }
+    sourcePlayersRefreshTimer.restart()
   }
+
+  onUnmatchedPlaybackStreamsChanged: sourcePlayersRefreshTimer.restart()
 
   readonly property bool mprisIsPlaying: isPlayerActive(activePlayer)
   onMprisIsPlayingChanged: {
@@ -116,18 +121,26 @@ Item {
       unmatchedStreamHoldTimer.stop()
       root.activeStreamPlaying = false
       root.activeStreamNode = null
+      root.preferredStreamNode = null
     }
   }
 
-  readonly property bool usingStreamFallback: (!mprisIsPlaying && activeStreamNode !== null && activeStreamPlaying)
-    || (activePlayer === null && activeStreamNode !== null)
-  readonly property var activeStreamInfo: usingStreamFallback ? MediaModel.streamDisplayInfo(activeStreamNode) : null
+  readonly property var shownStreamNode: {
+    if (!mprisIsPlaying && activeStreamNode !== null && activeStreamPlaying) return activeStreamNode
+    if (!mprisIsPlaying && preferredStreamNode !== null) return preferredStreamNode
+    if (activePlayer === null && activeStreamNode !== null) return activeStreamNode
+    return null
+  }
+  readonly property bool usingStreamFallback: shownStreamNode !== null
+  readonly property int activeStreamId: shownStreamNode ? Number(shownStreamNode.id) : -1
+  readonly property var activeStreamInfo: usingStreamFallback ? MediaModel.streamDisplayInfo(shownStreamNode) : null
   readonly property string streamIcon: activeStreamInfo ? activeStreamInfo.icon : ""
   readonly property string streamSourceName: activeStreamInfo ? activeStreamInfo.sourceName : ""
+  readonly property string streamDesktopEntry: activeStreamInfo ? activeStreamInfo.desktopEntry : ""
 
   // Per-app volume: the PipeWire stream node correlated to the active player or stream.
   readonly property var activePlayerStream: usingStreamFallback
-    ? activeStreamNode
+    ? shownStreamNode
     : (activePlayer ? MediaModel.findPlayerStream(activePlayer, playbackStreams) : null)
   readonly property bool hasVolumeControl: activePlayerStream !== null && activePlayerStream.audio !== null
   readonly property real volume: hasVolumeControl ? activePlayerStream.audio.volume : 1.0
@@ -355,7 +368,9 @@ Item {
   // repeatable crashes in Qt6QmlModels. Keep the UI model one event-loop turn
   // behind the service mutation instead.
   property var displaySourcePlayers: []
+  property var displayStreamSources: []
   readonly property var sourcePlayers: displaySourcePlayers
+  readonly property var streamSources: displayStreamSources
   readonly property var sourceCyclePlayers: orderedCycleSourcePlayers()
   // playerStartedAt changes every time syncPlayingOrder() runs (it writes playerStartedAt = next).
   // syncPlayingOrder() is called on every onIsPlayingChanged (via Instantiator below) and on
@@ -826,6 +841,7 @@ Item {
     unmatchedStreamHoldTimer.stop()
     root.activeStreamPlaying = false
     root.activeStreamNode = null
+    root.preferredStreamNode = null
 
     // Switching sources hands playback over: pause whatever else is currently
     // playing so two players never run at once, then start the chosen source
@@ -842,6 +858,29 @@ Item {
     if (!player.isPlaying && (player.canPlay || player.canTogglePlaying)) {
       playPlayer(player)
     }
+    return true
+  }
+
+  function selectStream(streamId) {
+    var targetId = Number(streamId)
+    if (!isFinite(targetId)) return false
+    var targetNode = null
+    for (var i = 0; i < playbackStreams.length; i++) {
+      if (playbackStreams[i] && Number(playbackStreams[i].id) === targetId) {
+        targetNode = playbackStreams[i]
+        break
+      }
+    }
+    if (!targetNode) return false
+
+    // Pause any playing MPRIS sources so focus hands cleanly to the selected stream.
+    for (var j = 0; j < players.length; j++) {
+      var p = players[j]
+      if (p && p.isPlaying) pausePlayer(p)
+    }
+
+    root.preferredStreamNode = targetNode
+    root.activeStreamNode = targetNode
     return true
   }
 
@@ -1005,6 +1044,36 @@ Item {
 
   function refreshSourcePlayers() {
     displaySourcePlayers = orderedSourcePlayers().slice()
+    var streams = []
+    var seen = {}
+    var activeId = shownStreamNode ? Number(shownStreamNode.id) : -1
+    var raw = unmatchedPlaybackStreams || []
+    for (var i = 0; i < raw.length; i++) {
+      var n = raw[i]
+      if (!n) continue
+      var info = MediaModel.streamDisplayInfo(n)
+      if (!info) continue
+      var canonical = String(info.sourceName || info.identity || "").toLowerCase().replace(/[^a-z0-9]+/g, "")
+      if (!canonical) canonical = "pw" + Number(n.id)
+      var entry = {
+        isStream: true,
+        streamId: Number(n.id),
+        key: "pw:" + Number(n.id),
+        name: info.sourceName,
+        title: info.title,
+        artist: info.artist,
+        icon: info.icon,
+        desktopEntry: info.desktopEntry
+      }
+      if (seen[canonical] !== undefined) {
+        // Prefer the active stream node if the same app has multiple streams.
+        if (Number(n.id) === activeId) streams[seen[canonical]] = entry
+        continue
+      }
+      seen[canonical] = streams.length
+      streams.push(entry)
+    }
+    displayStreamSources = streams
   }
 
   Timer {
@@ -1137,10 +1206,23 @@ Item {
         var p = displaySourcePlayers[i]
         if (!p) continue
         out.push({
+          kind: "mpris",
           key: playerKey(p),
           label: playerAppLabel(p),
           state: playerStateIndex(p),
           streams: MediaModel.matchingActiveStreams(p, playbackStreams).length
+        })
+      }
+      for (var j = 0; j < displayStreamSources.length; j++) {
+        var s = displayStreamSources[j]
+        if (!s) continue
+        out.push({
+          kind: "stream",
+          key: s.key,
+          streamId: s.streamId,
+          label: s.name,
+          title: s.title,
+          active: root.usingStreamFallback && root.activeStreamId === s.streamId
         })
       }
       return JSON.stringify(out)
