@@ -100,38 +100,25 @@ Item {
   }
 
   readonly property real audioLevel: fallbackPeakActive ? fallbackPeakLevel : builtinAudioLevel
+  property real audioBass: 0
+  property real audioMid: 0
+  property real audioTreble: 0
+  property real audioBeat: 0
+  property var audioBands: [0, 0, 0, 0, 0, 0, 0, 0]
+  readonly property bool hasAudioSpectrum: fallbackPeakActive
 
-  // Quickshell's PwNodePeakMonitor cannot read a stream whose channel map is
-  // Unknown/NA: it errors on every sample and reports a flat 0 (this was the
-  // Spotify 44.1kHz case noted below - that node maps [Unknown, Unknown]). Such
-  // streams get no monitor at all (peakCandidateStreams) and are driven by the
-  // pw-record fallback instead. Streams with a readable map keep the built-in
-  // monitor; they are not silently switched to the fallback, because a flat 0
-  // there is indistinguishable from genuine silence and would make the extra
-  // capture process start and stop on every quiet passage.
+  // Quickshell's PwNodePeakMonitor cannot read streams whose channel map is
+  // Unknown/NA (e.g. Spotify), and only exposes a single scalar peak even on
+  // readable streams. Whenever playback is active on a non-Bluetooth sink, we
+  // capture raw 16kHz mono PCM from the sink monitor via pw-record (--raw,
+  // avoiding pw-record's default big-endian Sun .au container which caused
+  // byte-swapped full-scale noise) and compute RMS loudness, 8 log-spaced FFT
+  // frequency bands, bass/mid/treble energy, and onset beat punch in real time.
+  // On Bluetooth sinks, pw-record stays off to avoid A2DP->HFP switching and
+  // PwNodePeakMonitor provides the scalar fallback.
   readonly property bool audioLevelUnreliable: audioCandidateStreams.length > 0 && peakCandidateStreams.length === 0
-  readonly property bool hasLiveAudioLevel: audioCandidateStreams.length > 0 && (!audioLevelUnreliable || fallbackPeakActive)
+  readonly property bool hasLiveAudioLevel: fallbackPeakActive || peakCandidateStreams.length > 0
 
-  // Fallback peak meter for streams the built-in PwNodePeakMonitor can't read
-  // (see audioLevelUnreliable above). Since a direct `pw-record` capture of the
-  // same node independently proved real, non-silent audio was available, drive
-  // the visualizer from that instead of settling for a non-reactive placeholder.
-  // Runs pw-record piped through a small python3 peak calculator only while
-  // confirmed needed (audioLevelUnreliable), so normal working streams never pay
-  // for an extra process. The node id is validated as a plain non-negative
-  // integer both before constructing the command and again inside the script,
-  // and passed as a positional arg after "--" (never interpolated into the
-  // script text) - the same pattern the artwork-fetch process above uses for
-  // untrusted-ish values.
-  // The flat ~0.006 floor seen here (one loud buffer, then near-silence while
-  // music is audibly playing) was NOT a property of the stream node: it is what
-  // pw-record returns for any --target without stream.capture.sink=true, which
-  // is required to attach the capture to the target's *monitor* ports rather
-  // than to the node itself. Measured live on this system with the property
-  // set: sink node ~0.20-0.29, Spotify stream node ~0.40 - both reactive. Do
-  // not drop that property from the command below or the visualizer goes flat
-  // again. The default sink is still preferred as the target because it mixes
-  // every stream of the player; the stream node is a last resort.
   readonly property var fallbackPeakTargetNode: {
     var sink = root.audioSink
     if (sink && sink.id !== undefined && sink.id !== null) return sink
@@ -140,10 +127,19 @@ Item {
   property real fallbackPeakLevel: 0
   property bool fallbackPeakActive: false
 
-  function stopFallbackPeakMeter() {
-    fallbackPeakProc.running = false
+  function resetAudioSpectrum() {
     root.fallbackPeakActive = false
     root.fallbackPeakLevel = 0
+    root.audioBass = 0
+    root.audioMid = 0
+    root.audioTreble = 0
+    root.audioBeat = 0
+    root.audioBands = [0, 0, 0, 0, 0, 0, 0, 0]
+  }
+
+  function stopFallbackPeakMeter() {
+    fallbackPeakProc.running = false
+    root.resetAudioSpectrum()
   }
 
   function startFallbackPeakMeter() {
@@ -153,24 +149,15 @@ Item {
     if (!Number.isInteger(nodeId) || nodeId < 0) return
 
     fallbackPeakProc.running = false
-    root.fallbackPeakActive = false
-    root.fallbackPeakLevel = 0
+    root.resetAudioSpectrum()
     // "set -m" gives the backgrounded pipeline its own process group, so a single
     // signal to the negative PID (-$JOB_PID) reaches both pw-record and python3.
-    // Necessary: Quickshell's Process only signals its direct child (this bash
-    // instance) when stopped, and a plain `cmd1 | cmd2 &` job doesn't otherwise
-    // get its own child processes cleaned up just because the parent script
-    // exits - verified live (a standalone test without this left pw-record and
-    // python3 running as orphans after the parent bash was killed). Also
-    // verified: running python3 as a background job (not a blocking foreground
-    // command) is required for the trap to fire promptly on SIGTERM at all -
-    // a foreground `python3 ... <&coproc_fd` blocks bash's signal handling
-    // until python3 itself exits, which only happens once pw-record dies,
-    // which only happens once the trap runs - a deadlock with the earlier
-    // foreground-python3 design.
+    // --raw is essential: without it `pw-record -` writes big-endian Sun .au
+    // (.snd header + BE16 samples), which byte-swaps quiet audio into full-scale
+    // noise when unpacked as little-endian.
     fallbackPeakProc.command = [
       "bash", "-c",
-      "set -uo pipefail; NODE_ID=\"$1\"; if ! [[ \"$NODE_ID\" =~ ^[0-9]+$ ]]; then exit 1; fi; set -m; pw-record --target=\"$NODE_ID\" -P '{ stream.capture.sink=true format=s16 rate=44100 channels=2 }' - 2>/dev/null | python3 -u -c '\nimport struct, sys\nwhile True:\n    data = sys.stdin.buffer.read(4096)\n    if not data:\n        break\n    n = len(data) // 2\n    if n == 0:\n        continue\n    samples = struct.unpack(\"<\" + str(n) + \"h\", data[:n * 2])\n    peak = max(abs(s) for s in samples) / 32768.0\n    print(\"%.4f\" % peak, flush=True)\n' & JOB_PID=$!; trap 'kill -TERM -- \"-$JOB_PID\" 2>/dev/null' EXIT TERM INT; wait \"$JOB_PID\"",
+      "set -uo pipefail; NODE_ID=\"$1\"; if ! [[ \"$NODE_ID\" =~ ^[0-9]+$ ]]; then exit 1; fi; set -m; pw-record --raw --latency=25ms --rate=16000 --channels=1 --format=s16 --target=\"$NODE_ID\" -P '{ stream.capture.sink=true }' - 2>/dev/null | python3 -u -c '\nimport math, struct, sys\nN, READ_N = 256, 512\ntry:\n    import numpy as np\n    USE_NP = True\n    WIN_NP = np.hanning(N)\nexcept Exception:\n    USE_NP = False\n    WIN = [0.5 * (1.0 - math.cos(2.0 * math.pi * i / (N - 1))) for i in range(N)]\n    BITREV = [int(format(i, \"08b\")[::-1], 2) for i in range(N)]\n    TW_R, TW_I = [], []\n    sz = 2\n    while sz <= N:\n        half = sz // 2\n        ang = -2.0 * math.pi / sz\n        TW_R.append([math.cos(ang * k) for k in range(half)])\n        TW_I.append([math.sin(ang * k) for k in range(half)])\n        sz *= 2\nBANDS = ((1, 3), (3, 5), (5, 9), (9, 16), (16, 28), (28, 48), (48, 80), (80, 128))\nWEIGHTS = (1.0, 1.15, 1.35, 1.6, 1.9, 2.3, 2.8, 3.4)\nref = 0.12\nbass_avg = 0.0\nread_bytes = READ_N * 2\ntry:\n    while True:\n        buf = bytearray()\n        while len(buf) < read_bytes:\n            chunk = sys.stdin.buffer.read(read_bytes - len(buf))\n            if not chunk:\n                break\n            buf.extend(chunk)\n        if len(buf) < read_bytes:\n            break\n        if USE_NP:\n            arr = np.frombuffer(buf, dtype=\"<i2\").astype(np.float64) * (1.0 / 32768.0)\n            rms = float(np.sqrt(np.mean(arr * arr)))\n            if rms < 0.0015:\n                bass_avg *= 0.85\n                ref = max(0.06, ref * 0.995)\n                print(\"0 0 0 0 0 0 0 0 0 0 0 0 0\", flush=True)\n                continue\n            spec = np.abs(np.fft.rfft(arr[-N:] * WIN_NP)) / (N * 0.25)\n            raw_bands = [float(np.sqrt(np.sum(spec[lo:hi] * spec[lo:hi]))) * w for (lo, hi), w in zip(BANDS, WEIGHTS)]\n        else:\n            samples = struct.unpack(\"<\" + str(READ_N) + \"h\", buf)\n            sq = 0.0\n            for s in samples:\n                sq += s * s\n            rms = math.sqrt(sq / READ_N) / 32768.0\n            if rms < 0.0015:\n                bass_avg *= 0.85\n                ref = max(0.06, ref * 0.995)\n                print(\"0 0 0 0 0 0 0 0 0 0 0 0 0\", flush=True)\n                continue\n            off = READ_N - N\n            re = [samples[off + BITREV[i]] * WIN[BITREV[i]] / 32768.0 for i in range(N)]\n            im = [0.0] * N\n            st, sz = 0, 2\n            while sz <= N:\n                half = sz // 2\n                tr, ti = TW_R[st], TW_I[st]\n                for start in range(0, N, sz):\n                    for k in range(half):\n                        i1 = start + k\n                        i2 = i1 + half\n                        vr = re[i2] * tr[k] - im[i2] * ti[k]\n                        vi = re[i2] * ti[k] + im[i2] * tr[k]\n                        re[i2] = re[i1] - vr\n                        im[i2] = im[i1] - vi\n                        re[i1] += vr\n                        im[i1] += vi\n                st += 1\n                sz *= 2\n            raw_bands = []\n            for (lo, hi), w in zip(BANDS, WEIGHTS):\n                acc = 0.0\n                for b in range(lo, hi):\n                    acc += re[b] * re[b] + im[b] * im[b]\n                raw_bands.append(math.sqrt(acc) / (N * 0.25) * w)\n        ref = min(0.55, max(0.06, ref * 0.992, rms * 1.45))\n        scale = 1.0 / max(0.06, ref)\n        lvl = min(1.0, (rms * scale) ** 0.8)\n        nb = [min(1.0, (b * scale * 0.72) ** 0.82) for b in raw_bands]\n        raw_bass = max(raw_bands[0], raw_bands[1])\n        beat = max(0.0, min(1.0, (raw_bass - bass_avg * 1.12) / max(0.03, ref * 0.65)))\n        bass_avg = bass_avg * 0.82 + raw_bass * 0.18\n        bass = max(nb[0], nb[1])\n        mid = (nb[2] + nb[3] + nb[4]) / 3.0\n        treble = (nb[5] + nb[6] + nb[7]) / 3.0\n        vals = [lvl, bass, mid, treble, beat] + nb\n        print(\" \".join(\"%.3f\" % v for v in vals), flush=True)\nexcept (BrokenPipeError, KeyboardInterrupt):\n    pass\n' & JOB_PID=$!; trap 'kill -TERM -- \"-$JOB_PID\" 2>/dev/null' EXIT TERM INT; wait \"$JOB_PID\"",
       "--",
       String(nodeId)
     ]
@@ -178,7 +165,7 @@ Item {
   }
 
   // Capturing a playback stream with pw-record can make a Bluetooth sink switch
-  // from A2DP music mode to the mono HFP hands-free profile, so the fallback is
+  // from A2DP music mode to the mono HFP hands-free profile, so the analyzer is
   // never used while audio is going out over Bluetooth. The pipewire sink name
   // (e.g. "bluez_output.88_C9_E8_...") is the reliable signal.
   readonly property var audioSink: Pipewire.defaultAudioSink
@@ -191,13 +178,10 @@ Item {
   readonly property bool bluetoothOutput: audioSinkName.indexOf("bluez") !== -1
 
   readonly property bool fallbackWanted: isPlaying
-    && audioLevelUnreliable
     && !bluetoothOutput
     && fallbackPeakTargetNode !== null
 
-  // Single place deciding whether the pw-record meter should be running. Driven
-  // by the fallbackWanted binding so a track change, pause, sink change or a
-  // newly playable stream starts/stops it exactly once.
+  // Single place deciding whether the pw-record analyzer should be running.
   function updateFallbackPeakMeter() {
     if (root.fallbackWanted) {
       if (!fallbackPeakProc.running) root.startFallbackPeakMeter()
@@ -229,16 +213,30 @@ Item {
     stdout: SplitParser {
       splitMarker: "\n"
       onRead: function(data) {
-        var v = parseFloat(data)
-        if (isFinite(v)) {
-          root.fallbackPeakActive = true
-          root.fallbackPeakLevel = Math.max(0, Math.min(1, v))
+        var parts = String(data || "").trim().split(" ")
+        if (parts.length < 13) return
+        var lvl = parseFloat(parts[0])
+        var bass = parseFloat(parts[1])
+        var mid = parseFloat(parts[2])
+        var treble = parseFloat(parts[3])
+        var beat = parseFloat(parts[4])
+        if (!isFinite(lvl)) return
+        var bands = []
+        for (var i = 0; i < 8; i++) {
+          var b = parseFloat(parts[5 + i])
+          bands.push(isFinite(b) ? Math.max(0, Math.min(1, b)) : 0)
         }
+        root.fallbackPeakActive = true
+        root.fallbackPeakLevel = Math.max(0, Math.min(1, lvl))
+        root.audioBass = isFinite(bass) ? Math.max(0, Math.min(1, bass)) : 0
+        root.audioMid = isFinite(mid) ? Math.max(0, Math.min(1, mid)) : 0
+        root.audioTreble = isFinite(treble) ? Math.max(0, Math.min(1, treble)) : 0
+        root.audioBeat = isFinite(beat) ? Math.max(0, Math.min(1, beat)) : 0
+        root.audioBands = bands
       }
     }
     onExited: {
-      root.fallbackPeakActive = false
-      root.fallbackPeakLevel = 0
+      root.resetAudioSpectrum()
     }
   }
 
@@ -930,6 +928,11 @@ Item {
       playingViaStream: playingViaStream,
       serviceIsPlaying: root.isPlaying,
       audioLevel: root.audioLevel,
+      audioBass: root.audioBass,
+      audioMid: root.audioMid,
+      audioTreble: root.audioTreble,
+      audioBeat: root.audioBeat,
+      hasAudioSpectrum: root.hasAudioSpectrum,
       activePlayerStreamFound: root.activePlayerStream !== null,
       audioCandidateStreamCount: root.audioCandidateStreams.length,
       peakMonitorStreamCount: root.peakCandidateStreams.length,

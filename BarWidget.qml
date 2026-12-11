@@ -385,73 +385,37 @@ BarWidget {
     if (mediaService && typeof mediaService.toggleMute === "function") mediaService.toggleMute()
   }
 
-  // While playing, drive amplitude from the active player's real PipeWire peak level
-  // (mediaService.audioLevel) so all visualizer modes react to actual loudness instead of
-  // a constant.
-  //
-  // 100% music-follow mode: the energy IS the player stream's real PipeWire
-  // peak, passed through unchanged. No synthetic floor (silence in the track
-  // reads as flat, not as a fake minimum), no fake full-level fallback when
-  // no stream is matched (no data must not fabricate music), and only a 30ms
-  // micro-smooth (~2 frames) to kill single-sample flicker without any
-  // readable lag. Hence gain 1.0: the 2.4→1.15 history predates this - those
-  // boosts existed to compensate floors/fallbacks that made the amplitude
-  // curve lie. Nothing lies anymore: amplitude == loudness.
-  // (mediaService.audioLevel) so all visualizer modes react to actual loudness instead of
-  // a constant. Falls back to the old fixed energy when no matching PipeWire stream could
-  // be found for the player at all. Paused/idle keep the ambient drift levels.
-  //
-  // "Fake" look restored per preference: a synthetic floor keeps the shapes
-  // breathing even in quiet passages, the no-stream fallback pins full
-  // liveliness, and gain 1.15 keeps ordinary playback high on the curve.
-  // The 160ms ease + pause→play snap give the flow its smooth, always-alive
-  // character (favoured over the strict 1:1 peak-follow look, which read too
-  // flat on a 30px-tall pill).
-  property real audioGain: 1.15
-  property real audioFloor: 0.15
+  // Real-time audio levels from Service.qml (raw 16kHz PipeWire FFT spectrum
+  // on wired/speaker sinks, scalar PwNodePeakMonitor on Bluetooth). No fake
+  // floor or fabricated 1.0 fallback: true silence settles flat, and beats,
+  // vocals, and hi-hats drive the visualizer directly.
   readonly property real liveAudioLevel: (mediaService && mediaService.audioLevel) || 0
+  readonly property real liveAudioBass: (mediaService && mediaService.audioBass) || 0
+  readonly property real liveAudioMid: (mediaService && mediaService.audioMid) || 0
+  readonly property real liveAudioTreble: (mediaService && mediaService.audioTreble) || 0
+  readonly property real liveAudioBeat: (mediaService && mediaService.audioBeat) || 0
+  readonly property var liveAudioBands: (mediaService && mediaService.audioBands && mediaService.audioBands.length === 8)
+    ? mediaService.audioBands : [0, 0, 0, 0, 0, 0, 0, 0]
   readonly property bool hasLiveAudioLevel: Boolean(mediaService && mediaService.hasLiveAudioLevel)
+  readonly property bool hasAudioSpectrum: Boolean(mediaService && mediaService.hasAudioSpectrum)
+
+  // Fast-attack / smooth-decay envelopes updated at display refresh rate inside
+  // phaseDriver so drum transients snap up immediately (~35ms) and decay
+  // smoothly (~110ms) to 0 in silence or pause.
+  property real currentEnergy: 0
+  property real smoothBass: 0
+  property real smoothMid: 0
+  property real smoothTreble: 0
+  property real smoothBeat: 0
+  property real scalarLevelAvg: 0
+  property var smoothBands: [0, 0, 0, 0, 0, 0, 0, 0]
+
   readonly property color visualizerColor: {
     var foreground = root.bar ? root.bar.barForeground : Commons.Color.foreground
-    if (root.currentEnergy > 0.82) return Qt.lighter(foreground, 1.35)
-    if (root.currentEnergy > 0.58) return Qt.lighter(foreground, 1.15)
+    if (root.currentEnergy > 0.78 || root.smoothBeat > 0.55) return Qt.lighter(foreground, 1.35)
+    if (root.currentEnergy > 0.45) return Qt.lighter(foreground, 1.15)
     return foreground
   }
-  readonly property real targetEnergy: {
-    if (!isPlaying) return 0
-    if (!hasLiveAudioLevel) return 1.0
-    return Math.max(audioFloor, Math.min(1.0, liveAudioLevel * audioGain))
-  }
-  property real currentEnergy: targetEnergy
-
-  // Pressing play should start the visualizer *with* the audio, not a ramp
-  // behind it: on a pause→play edge the ease is disabled for a tick so the
-  // bound level jumps straight to its target, then the 160ms easing resumes
-  // for ongoing changes. (The knob flips Behavior.enabled rather than writing
-  // `currentEnergy` - an imperative write would permanently break the
-  // targetEnergy binding.)
-  property bool resumeSnap: false
-
-  onIsPlayingChanged: {
-    if (isPlaying) {
-      resumeSnap = true
-      resumeSnapTimer.restart()
-    } else {
-      resumeSnap = false
-    }
-  }
-
-  Timer {
-    id: resumeSnapTimer
-    interval: 1
-    onTriggered: root.resumeSnap = false
-  }
-
-  Behavior on currentEnergy {
-    enabled: !root.resumeSnap
-    NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutQuad }
-  }
-  onCurrentEnergyChanged: waveCanvas.requestPaint()
 
   readonly property bool timelineSeekable: Boolean(activePlayer && activePlayer.canSeek)
 
@@ -1108,30 +1072,78 @@ BarWidget {
 
       property real phase: 0
 
-      // Phase speed scales with root.currentEnergy instead of running on a fixed
-      // wall-clock loop: previously phase advanced a full cycle every 2200ms
-      // regardless of what was playing, so only the wave's amplitude reacted to
-      // real audio - the motion itself always looked like the same repeating
-      // loop no matter how loud or quiet the track got (reported: "moving in a
-      // short loop", not in sync with the sound). Baseline rate matches the old
-      // fixed 2200ms/cycle; energy scales it from ~0.4x (quiet/idle ambient
-      // drift, motion never freezes abruptly) up to ~2x (loud) so a real beat
-      // drop visibly speeds the motion up, not just its amplitude.
+      // Real-time audio envelope & phase driver. Runs while playing and briefly
+      // after pause/silence until the wave gracefully settles to flat, then
+      // stops completely (0% CPU while idle).
       FrameAnimation {
         id: phaseDriver
-        running: root.isPlaying && root.visible && !root.isMinimized && !Style.reduceMotion
+        running: (root.isPlaying || root.currentEnergy > 0.002 || root.smoothBass > 0.002 || root.smoothMid > 0.002 || root.smoothTreble > 0.002)
+          && root.visible && !root.isMinimized && !Style.reduceMotion
           && !root.underFullscreen && (!root.bar || (!root.bar.barHidden && !root.bar.sessionLocked))
-        readonly property real baseRate: (Math.PI * 2) / 2.2
+        readonly property real baseRate: (Math.PI * 2) / 2.0
 
         onTriggered: {
           if (frameTime <= 0 || frameTime > 1) return
-          var speed = baseRate * (0.4 + root.currentEnergy * 1.6)
-          var next = waveCanvas.phase + speed * frameTime
-          waveCanvas.phase = next >= Math.PI * 2 ? next - Math.PI * 2 : next
+          var atk = 1.0 - Math.exp(-frameTime * 30.0)
+          var rel = 1.0 - Math.exp(-frameTime * 9.5)
+          var beatRel = 1.0 - Math.exp(-frameTime * 14.0)
+
+          function stepEnv(cur, target, releaseAlpha) {
+            var next = cur + (target - cur) * (target > cur ? atk : releaseAlpha)
+            return next < 0.001 ? 0 : next
+          }
+
+          var tLvl = 0, tBass = 0, tMid = 0, tTreble = 0, tBeat = 0
+          var tBands = [0, 0, 0, 0, 0, 0, 0, 0]
+
+          if (root.isPlaying && root.hasLiveAudioLevel) {
+            tLvl = root.liveAudioLevel
+            if (root.hasAudioSpectrum) {
+              tBass = root.liveAudioBass
+              tMid = root.liveAudioMid
+              tTreble = root.liveAudioTreble
+              tBeat = root.liveAudioBeat
+              tBands = root.liveAudioBands
+            } else {
+              // Scalar peak fallback (e.g. Bluetooth): derive real onset punch
+              // from liveAudioLevel vs its slow average without faking motion.
+              var avgAlpha = 1.0 - Math.exp(-frameTime * 3.5)
+              root.scalarLevelAvg = root.scalarLevelAvg + (tLvl - root.scalarLevelAvg) * avgAlpha
+              tBeat = Math.max(0, Math.min(1, (tLvl - root.scalarLevelAvg * 1.08) * 3.2))
+              tBass = Math.min(1, tLvl * 0.9 + tBeat * 0.4)
+              tMid = tLvl * 0.85
+              tTreble = tLvl * 0.65
+              for (var bi = 0; bi < 8; bi++) {
+                var shape = 0.7 + 0.3 * Math.sin(waveCanvas.phase * 1.4 + bi * 0.8)
+                tBands[bi] = Math.min(1, (bi < 2 ? tBass : (bi < 5 ? tMid : tTreble)) * shape)
+              }
+            }
+          } else {
+            root.scalarLevelAvg = root.scalarLevelAvg * (1.0 - rel)
+          }
+
+          root.currentEnergy = stepEnv(root.currentEnergy, tLvl, rel)
+          root.smoothBass = stepEnv(root.smoothBass, tBass, rel)
+          root.smoothMid = stepEnv(root.smoothMid, tMid, rel)
+          root.smoothTreble = stepEnv(root.smoothTreble, tTreble, rel)
+          root.smoothBeat = stepEnv(root.smoothBeat, tBeat, beatRel)
+
+          var sb = root.smoothBands
+          var nextBands = new Array(8)
+          for (var i = 0; i < 8; i++) {
+            nextBands[i] = stepEnv(sb[i] || 0, tBands[i] || 0, rel)
+          }
+          root.smoothBands = nextBands
+
+          // Advance phase strictly with real sound: stills in silence, surges on beats.
+          var motion = root.currentEnergy * 1.45 + root.smoothBeat * 1.9
+          if (motion > 0.005) {
+            var nextPhase = waveCanvas.phase + baseRate * motion * frameTime
+            waveCanvas.phase = nextPhase >= Math.PI * 2 ? nextPhase - Math.PI * 2 : nextPhase
+          }
+          waveCanvas.requestPaint()
         }
       }
-
-      onPhaseChanged: requestPaint()
 
       onPaint: {
         var ctx = getContext("2d")
@@ -1140,122 +1152,124 @@ BarWidget {
 
         var midY = height / 2
         var energy = root.currentEnergy
+        var bass = root.smoothBass
+        var mid = root.smoothMid
+        var treble = root.smoothTreble
+        var beat = root.smoothBeat
+        var bands = root.smoothBands
         var mode = root.visualizerMode
 
-        // Multi-frequency rhythm & beat intensity physics
-        var bassPulse = Math.pow(Math.abs(Math.sin(phase * 2.5)), 3) * energy
-        var melodySwell = (0.5 + 0.5 * Math.sin(phase * 0.35)) * energy
-        var intensity = 0.2 + (bassPulse * 0.5 + melodySwell * 0.3) * energy
-
-        // Color flow: every mode paints through a horizontal palette gradient
-        // whose phase scrolls with the same music clock as the shapes (phase),
-        // so colors ripple through the visualizer instead of a flat monochrome
-        // wash. Ties scroll speed to the existing energy-scaled phase rate, so
-        // it never runs while paused and slows on quiet passages.
         var flowPhase = phase * 0.35
-        var dimAlpha = energy > 0.4 ? 1.0 : 0.4
+        var dimAlpha = Math.max(0.28, Math.min(1.0, 0.28 + energy * 0.72 + beat * 0.2))
         function buildFlow(offset, alpha) {
           var g = ctx.createLinearGradient(0, 0, width, 0)
-          for (var k = 0; k <= 40; k++)
-            g.addColorStop(k / 40, root.flowPaletteColor(k / 40 * 2 - flowPhase + (offset || 0), alpha))
+          for (var k = 0; k <= 12; k++)
+            g.addColorStop(k / 12, root.flowPaletteColor(k / 12 * 2 - flowPhase + (offset || 0), alpha))
           return g
         }
 
         if (mode === "wave") {
-          // 1. TRIPLE HARMONIC REACTIVE OCEAN WAVE
-          var amp = height * (0.06 + energy * (0.22 + intensity * 0.15))
-
-          ctx.lineWidth = 1.2 + bassPulse * 0.8
+          // 1. REAL-SOUND 3-BAND REACTIVE RIBBON WAVES
+          // Wave 1 (main): Bass & kick-drum beat punch
+          var ampBass = height * Math.min(0.46, bass * 0.34 + beat * 0.16)
+          ctx.lineWidth = 1.15 + beat * 1.15 + bass * 0.35
           ctx.strokeStyle = buildFlow(0, dimAlpha)
           ctx.beginPath()
           for (var x = 0; x <= width; x += 3) {
-            var k = (x / width) * Math.PI * 4
-            var y = midY + Math.sin(k + phase * (0.8 + energy * 0.4)) * Math.cos(k * 0.5 + phase * 0.6) * amp
+            var u = x / width
+            var taper = Math.sin(u * Math.PI)
+            var k = u * Math.PI * 4
+            var y = midY + Math.sin(k + phase * 1.1) * Math.cos(k * 0.5 + phase * 0.55) * ampBass * taper
             if (x === 0) ctx.moveTo(x, y)
             else ctx.lineTo(x, y)
           }
           ctx.stroke()
 
-          // Companion wave: draws whenever anything at all is audible (the
-          // envelope already keeps it subtle in quiet passages), paints the
-          // palette offset in the OPPOSITE direction so at any x-position its
-          // hue never matches the main wave, and stays clearly readable
-          // against it (near-full palette brightness). Offset +2.5 at 60%
-          // alpha was effectively invisible - half the loop resembles the
-          // main wave's hues and read as "only one wave".
-          if (energy > 0.05) {
-            ctx.lineWidth = 1.0 + bassPulse * 0.5
-            ctx.strokeStyle = buildFlow(-2.5, dimAlpha * 0.85)
+          // Wave 2 (mids): Vocals, guitars, synths
+          var ampMid = height * Math.min(0.42, mid * 0.38)
+          if (ampMid > 0.35) {
+            ctx.lineWidth = 0.95 + mid * 0.65
+            ctx.strokeStyle = buildFlow(-2.5, Math.min(1.0, dimAlpha * 0.9))
             ctx.beginPath()
             for (var x2 = 0; x2 <= width; x2 += 3) {
-              var k2 = (x2 / width) * Math.PI * 3
-              var y2 = midY + Math.sin(k2 - phase * 1.2) * (amp * 0.65)
+              var u2 = x2 / width
+              var taper2 = Math.sin(u2 * Math.PI)
+              var k2 = u2 * Math.PI * 3
+              var y2 = midY + Math.sin(k2 - phase * 1.35) * ampMid * taper2
               if (x2 === 0) ctx.moveTo(x2, y2)
               else ctx.lineTo(x2, y2)
             }
             ctx.stroke()
           }
 
-          // Third (finest) wave: a fast, small ripple that runs one quarter
-          // of the palette loop away from BOTH other waves' offsets (0 and
-          // -2.5), so three clearly distinct color streams cross and layer.
-          // It drifts opposite the main wave's direction for interleaving
-          // motion, and rides the real loudness envelope like the others.
-          if (energy > 0.05) {
-            ctx.lineWidth = 0.9 + bassPulse * 0.4
-            ctx.strokeStyle = buildFlow(1.25, dimAlpha * 0.75)
+          // Wave 3 (treble): Hi-hats, snares, upper shimmer
+          var ampTreble = height * Math.min(0.36, treble * 0.34)
+          if (ampTreble > 0.35) {
+            ctx.lineWidth = 0.85 + treble * 0.5
+            ctx.strokeStyle = buildFlow(1.25, Math.min(1.0, dimAlpha * 0.8))
             ctx.beginPath()
             for (var x3 = 0; x3 <= width; x3 += 3) {
-              var k3 = (x3 / width) * Math.PI * 5
-              var y3 = midY + Math.sin(k3 + phase * 1.5) * Math.cos(k3 * 0.3 + phase * 0.45) * (amp * 0.45)
+              var u3 = x3 / width
+              var taper3 = Math.sin(u3 * Math.PI)
+              var k3 = u3 * Math.PI * 6
+              var y3 = midY + Math.sin(k3 + phase * 1.8) * Math.cos(k3 * 0.35 - phase * 0.6) * ampTreble * taper3
               if (x3 === 0) ctx.moveTo(x3, y3)
               else ctx.lineTo(x3, y3)
             }
             ctx.stroke()
           }
         } else if (mode === "bars") {
-          // 2. ADAPTIVE FREQUENCY EQUALIZER BARS
+          // 2. REAL 8-BAND FFT EQUALIZER BARS (low bass left -> treble right)
           var numBars = root.showText ? 16 : 22
-          var barW = (width / numBars) * 0.45
-          var gap = (width / numBars) * 0.55
+          var barW = (width / numBars) * 0.48
+          var gap = (width / numBars) * 0.52
           ctx.fillStyle = buildFlow(0, dimAlpha)
           for (var b = 0; b < numBars; b++) {
-            var barFreq = Math.abs(Math.sin(phase * 2.0 + b * 0.75) * Math.cos(phase * 1.2 + b * 0.35))
-            var bh = (barFreq * (height * (0.15 + energy * (0.3 + intensity * 0.35))) + 2)
+            var pos = (b / Math.max(1, numBars - 1)) * 7.0
+            var bLo = Math.floor(pos)
+            var bHi = Math.min(7, bLo + 1)
+            var frac = pos - bLo
+            var bandVal = (bands[bLo] || 0) * (1.0 - frac) + (bands[bHi] || 0) * frac
+            var bh = Math.max(1.5, Math.min(height * 0.9, bandVal * height * 0.85 + (bLo < 2 ? beat * height * 0.14 : 0)))
             var bx = b * (barW + gap) + gap / 2
             var by = midY - bh / 2
             ctx.fillRect(bx, by, barW, bh)
           }
         } else if (mode === "dots") {
-          // 3. PULSING WAVE MATRIX BEADS
+          // 3. REAL SPECTRUM WAVE MATRIX BEADS
           var numDots = root.showText ? 14 : 18
           var step = width / (numDots + 1)
           ctx.fillStyle = buildFlow(1.5, dimAlpha)
           for (var d = 1; d <= numDots; d++) {
             var dx = d * step
-            var dotOsc = Math.sin(phase * 2.0 + d * 0.6)
-            var dy = midY + dotOsc * (height * (0.08 + energy * (0.18 + intensity * 0.16)))
-            var r = (1.5 + (bassPulse * 1.0) + (energy * 0.8))
+            var dPos = ((d - 1) / Math.max(1, numDots - 1)) * 7.0
+            var dLo = Math.floor(dPos)
+            var dHi = Math.min(7, dLo + 1)
+            var dFrac = dPos - dLo
+            var dBand = (bands[dLo] || 0) * (1.0 - dFrac) + (bands[dHi] || 0) * dFrac
+            var dotOsc = Math.sin(phase * 2.0 + d * 0.65)
+            var dy = midY + dotOsc * dBand * (height * 0.4)
+            var r = 1.2 + dBand * 1.4 + beat * 0.8
             ctx.beginPath()
             ctx.arc(dx, dy, r, 0, Math.PI * 2)
             ctx.fill()
           }
         } else if (mode === "particles") {
-          // 4. FLOWING SOUND DUST / SPARKS
+          // 4. REAL-ENERGY SOUND DUST / SPARKS
           var numParts = root.showText ? 12 : 16
           ctx.fillStyle = buildFlow(0.8, dimAlpha)
           for (var pIdx = 0; pIdx < numParts; pIdx++) {
-            var speed = 20 + energy * 20 + bassPulse * 10
-            var px = ((pIdx * 28 + (phase / (Math.PI * 2)) * width * (0.6 + energy * 0.6)) % width)
-            var py = midY + Math.sin(px * 0.08 + phase + pIdx) * (height * (0.08 + energy * (0.2 + intensity * 0.15)))
+            var pBand = bands[pIdx % 8] || energy
+            var px = ((pIdx * (width / numParts) + (phase / (Math.PI * 2)) * width * (0.5 + energy * 0.7)) % width)
+            var py = midY + Math.sin(px * 0.08 + phase + pIdx) * pBand * (height * 0.42)
             ctx.beginPath()
-            ctx.arc(px, py, 1.4 + energy * 0.8 + bassPulse * 0.6, 0, Math.PI * 2)
+            ctx.arc(px, py, 1.0 + pBand * 1.3 + beat * 0.7, 0, Math.PI * 2)
             ctx.fill()
           }
         } else if (mode === "pulse") {
-          // 5. RHYTHMIC BREATHING AUDIO HEARTBEAT
-          var pulseScale = 0.25 + energy * (0.35 + intensity * 0.4)
-          var grad = ctx.createRadialGradient(width / 2, midY, 2, width / 2, midY, (width / 2) * pulseScale)
+          // 5. REAL BASS & BEAT AUDIO HEARTBEAT
+          var pulseScale = 0.12 + bass * 0.58 + beat * 0.3
+          var grad = ctx.createRadialGradient(width / 2, midY, 1, width / 2, midY, Math.max(2, (width / 2) * pulseScale))
           grad.addColorStop(0, root.flowPaletteColor(phase * 0.35 + 1.0, dimAlpha))
           grad.addColorStop(0.55, root.flowPaletteColor(phase * 0.35 + 2.2, dimAlpha * 0.55))
           grad.addColorStop(1, "transparent")
