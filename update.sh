@@ -73,7 +73,8 @@ cleanup_plugin_tmp_files() {
 trap cleanup_plugin_tmp_files EXIT
 
 install_plugin_file() {
-    local src="$1" name="$2" dest="${TARGET_DIR}/${name}" dest_dir tmp
+    local src="$1" name="$2" dest_dir tmp
+    local dest="${TARGET_DIR}/${name}"
     if [ ! -L "${dest}" ] && [ "${src}" -ef "${dest}" ]; then
         return 0
     fi
