@@ -1053,7 +1053,7 @@ BarWidget {
     id: pill
     anchors.left: parent.left
     anchors.verticalCenter: parent.verticalCenter
-    height: Math.min(parent.height - Style.space(6), Style.space(28))
+    height: Math.min(Math.max(parent.height - Style.space(2), Style.space(18)), Style.space(28))
     width: root.isMinimized
       ? height
       : (root.showText ? (flowRow.implicitWidth + Style.space(16)) : Style.space(110))
@@ -1073,7 +1073,10 @@ BarWidget {
     Canvas {
       id: waveCanvas
       anchors.fill: parent
-      anchors.margins: Style.space(2)
+      anchors.leftMargin: Style.space(2)
+      anchors.rightMargin: Style.space(2)
+      anchors.topMargin: 1
+      anchors.bottomMargin: 1
       visible: !root.isMinimized
 
       property real phase: 0
@@ -1145,7 +1148,7 @@ BarWidget {
           root.smoothBands = nextBands
 
           // Advance phase strictly with real sound: stills in silence, surges on beats.
-          var motion = root.currentEnergy * 1.45 + root.smoothBeat * 1.9
+          var motion = root.currentEnergy * 1.9 + root.smoothBeat * 2.4
           if (motion > 0.005) {
             var nextPhase = waveCanvas.phase + baseRate * motion * frameTime
             waveCanvas.phase = nextPhase >= Math.PI * 2 ? nextPhase - Math.PI * 2 : nextPhase
@@ -1160,6 +1163,7 @@ BarWidget {
         if (width <= 0 || height <= 0) return
 
         var midY = height / 2
+        var maxAmp = Math.max(2, midY - 1.2)
         var energy = root.currentEnergy
         var bass = root.smoothBass
         var mid = root.smoothMid
@@ -1169,42 +1173,56 @@ BarWidget {
         var mode = root.visualizerMode
 
         var flowPhase = phase * 0.35
-        var dimAlpha = Math.max(0.28, Math.min(1.0, 0.28 + energy * 0.72 + beat * 0.2))
+        var dimAlpha = Math.max(0.3, Math.min(1.0, 0.3 + energy * 0.7 + beat * 0.25))
         function buildFlow(offset, alpha) {
           var g = ctx.createLinearGradient(0, 0, width, 0)
           for (var k = 0; k <= 12; k++)
             g.addColorStop(k / 12, root.flowPaletteColor(k / 12 * 2 - flowPhase + (offset || 0), alpha))
           return g
         }
+        // Smooth edge taper only on the outer 12% so waves fill the pill width cleanly.
+        function edgeTaper(u) {
+          var e = Math.min(1.0, Math.min(u, 1.0 - u) / 0.12)
+          return e * e * (3.0 - 2.0 * e)
+        }
+        // Sample the 8 real FFT bands symmetrically from center (low bass) to edges (treble).
+        function localBand(u) {
+          var dist = Math.abs(u * 2.0 - 1.0)
+          var pos = dist * 7.0
+          var lo = Math.floor(pos)
+          var hi = Math.min(7, lo + 1)
+          var f = pos - lo
+          return (bands[lo] || 0) * (1.0 - f) + (bands[hi] || 0) * f
+        }
 
         if (mode === "wave") {
           // 1. REAL-SOUND 3-BAND REACTIVE RIBBON WAVES
-          // Wave 1 (main): Bass & kick-drum beat punch
-          var ampBass = height * Math.min(0.46, bass * 0.34 + beat * 0.16)
-          ctx.lineWidth = 1.15 + beat * 1.15 + bass * 0.35
+          // Wave 1 (main): Bass + spectral-flux beat punch, shaped by live spectrum
+          var ampBass = maxAmp * Math.min(1.0, bass * 0.75 + energy * 0.25 + beat * 0.35)
+          ctx.lineWidth = 1.3 + beat * 1.1 + bass * 0.4
+          ctx.lineCap = "round"
           ctx.strokeStyle = buildFlow(0, dimAlpha)
           ctx.beginPath()
-          for (var x = 0; x <= width; x += 3) {
+          for (var x = 0; x <= width; x += 2) {
             var u = x / width
-            var taper = Math.sin(u * Math.PI)
-            var k = u * Math.PI * 4
-            var y = midY + Math.sin(k + phase * 1.1) * Math.cos(k * 0.5 + phase * 0.55) * ampBass * taper
+            var taper = edgeTaper(u)
+            var specMod = 0.55 + 0.45 * localBand(u)
+            var y = midY + Math.sin(u * Math.PI * 3.5 + phase * 1.35) * ampBass * specMod * taper
             if (x === 0) ctx.moveTo(x, y)
             else ctx.lineTo(x, y)
           }
           ctx.stroke()
 
-          // Wave 2 (mids): Vocals, guitars, synths
-          var ampMid = height * Math.min(0.42, mid * 0.38)
+          // Wave 2 (mids): Vocals, guitars, synths flowing in opposite direction
+          var ampMid = maxAmp * 0.88 * Math.min(1.0, mid * 0.9 + energy * 0.15)
           if (ampMid > 0.35) {
-            ctx.lineWidth = 0.95 + mid * 0.65
-            ctx.strokeStyle = buildFlow(-2.5, Math.min(1.0, dimAlpha * 0.9))
+            ctx.lineWidth = 1.05 + mid * 0.6
+            ctx.strokeStyle = buildFlow(-2.5, Math.min(1.0, dimAlpha * 0.92))
             ctx.beginPath()
-            for (var x2 = 0; x2 <= width; x2 += 3) {
+            for (var x2 = 0; x2 <= width; x2 += 2) {
               var u2 = x2 / width
-              var taper2 = Math.sin(u2 * Math.PI)
-              var k2 = u2 * Math.PI * 3
-              var y2 = midY + Math.sin(k2 - phase * 1.35) * ampMid * taper2
+              var taper2 = edgeTaper(u2)
+              var y2 = midY + Math.sin(u2 * Math.PI * 2.8 - phase * 1.6) * ampMid * taper2
               if (x2 === 0) ctx.moveTo(x2, y2)
               else ctx.lineTo(x2, y2)
             }
@@ -1212,16 +1230,15 @@ BarWidget {
           }
 
           // Wave 3 (treble): Hi-hats, snares, upper shimmer
-          var ampTreble = height * Math.min(0.36, treble * 0.34)
+          var ampTreble = maxAmp * 0.74 * Math.min(1.0, treble * 0.95)
           if (ampTreble > 0.35) {
-            ctx.lineWidth = 0.85 + treble * 0.5
-            ctx.strokeStyle = buildFlow(1.25, Math.min(1.0, dimAlpha * 0.8))
+            ctx.lineWidth = 0.9 + treble * 0.45
+            ctx.strokeStyle = buildFlow(1.25, Math.min(1.0, dimAlpha * 0.85))
             ctx.beginPath()
-            for (var x3 = 0; x3 <= width; x3 += 3) {
+            for (var x3 = 0; x3 <= width; x3 += 2) {
               var u3 = x3 / width
-              var taper3 = Math.sin(u3 * Math.PI)
-              var k3 = u3 * Math.PI * 6
-              var y3 = midY + Math.sin(k3 + phase * 1.8) * Math.cos(k3 * 0.35 - phase * 0.6) * ampTreble * taper3
+              var taper3 = edgeTaper(u3)
+              var y3 = midY + Math.sin(u3 * Math.PI * 5.2 + phase * 2.1) * ampTreble * taper3
               if (x3 === 0) ctx.moveTo(x3, y3)
               else ctx.lineTo(x3, y3)
             }
