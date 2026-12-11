@@ -301,27 +301,12 @@ BarWidget {
     }
   }
 
-  // Tide was forked from a plugin that registered itself under a per-user id
-  // (${USER_NAME}.media). Keep resolving that id as a fallback so an existing
-  // install of the ancestor plugin still supplies the service while the user
-  // migrates. Derived from the account running the shell, not hardcoded.
-  readonly property string legacyUserPluginId: {
-    var u = Quickshell.env("USER") || Quickshell.env("LOGNAME") || ""
-    return u ? (u + ".media") : ""
-  }
-
+  // Resolve only Tide's own service via PluginShellApi (Omarchy 4.5 / 4.6+
+  // scopes third-party plugins strictly to their own plugin ID).
   readonly property var mediaService: {
     if (service) return service
-    if (!root.bar || !root.bar.shell) return null
-    if (root.moduleName && root.bar.shell.serviceFor(root.moduleName))
-      return root.bar.shell.serviceFor(root.moduleName)
-    if (root.legacyUserPluginId && root.bar.shell.serviceFor(root.legacyUserPluginId))
-      return root.bar.shell.serviceFor(root.legacyUserPluginId)
-    if (root.bar.shell.serviceFor("omarchy.media"))
-      return root.bar.shell.serviceFor("omarchy.media")
-    if (root.bar.shell.firstPartyServiceFor("omarchy.media"))
-      return root.bar.shell.firstPartyServiceFor("omarchy.media")
-    return null
+    if (!root.bar || !root.bar.shell || !root.moduleName) return null
+    return root.bar.shell.serviceFor(root.moduleName)
   }
 
   function deduplicatePlayers(players) {
