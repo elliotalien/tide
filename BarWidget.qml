@@ -226,10 +226,10 @@ BarWidget {
     }
   }
 
-  // Validate and apply a flow mode change, then persist it exactly like the
-  // removed picker tiles did (gate -> assignment -> updateEntryInline).
+  // Validate and apply a flow mode change, then persist it.
   function setFlowMode(desired) {
     var m = String(desired || "").toLowerCase()
+    if (m === "sparks") m = "particles"
     if (m !== "wave" && m !== "bars" && m !== "dots" && m !== "particles" && m !== "pulse") return false
     // No-op assignments fire no change signal, so arming the gate first would
     // leave it stuck and make the next external settings push look like user
@@ -241,23 +241,39 @@ BarWidget {
     return true
   }
 
-  // Terminal command surface for the flow (the in-popup picker is gone):
-  //   qs -p /usr/share/omarchy/shell ipc call flow setMode bars
-  //   qs -p /usr/share/omarchy/shell ipc call flow getMode
-  //   qs -p /usr/share/omarchy/shell ipc call flow setShowText false
-  // Wrapped by ~/.local/bin/omarchy-flow for nicer naming (sparks alias etc).
+  // Terminal command surface for Tide:
+  //   omarchy-shell flow setMode bars         (wave|bars|dots|particles|sparks|pulse)
+  //   omarchy-shell flow getMode
+  //   omarchy-shell flow setShowText off      (on|off)
+  //   omarchy-shell flow toggleLyrics
+  //   omarchy-shell flow lyricsState
   IpcHandler {
     id: flowIpc
     target: "flow"
 
     function ping(): string { return "ok" }
 
-    // Pushed by the lyrics companion whenever its panel opens or closes,
-    // including its own auto-close. Broadcast to every bar instance so
-    // multi-monitor setups stay in sync.
-    function setLyricsOpen(value: string): string {
-      root.setLyricsPanelOpen(value === "true" || value === "1")
+    function toggleLyrics(): string {
+      root.broadcast("toggleLyrics")
       return "ok"
+    }
+
+    function lyricsState(): string {
+      return JSON.stringify({
+        open: root.lyricsOpen,
+        hasPlayer: !!root.activePlayer,
+        player: root.activePlayer ? (root.activePlayer.identity || root.activePlayer.desktopEntry || "") : "",
+        title: root.title,
+        artist: root.artist,
+        position: root.trackPosition,
+        length: root.trackLength,
+        isPlaying: root.isPlaying,
+        lineCount: root.lyricLines.length,
+        timed: root.lyricTimes.length === root.lyricLines.length && root.lyricLines.length > 0,
+        firstLineTime: root.lyricTimes.length > 0 ? root.lyricTimes[0] : -1,
+        index: root.currentLyricIndex,
+        status: root.lyricsStatus
+      })
     }
 
     function getMode(): string { return root.visualizerMode }
@@ -508,6 +524,7 @@ BarWidget {
     }
     root.trackPosition = position
     root.reseedPositionSync(position)
+    if (root.lyricsOpen) root.updateLyricIndex()
   }
 
   function formatTime(seconds) {
@@ -515,15 +532,18 @@ BarWidget {
     return Math.floor(total / 60) + ":" + (total % 60 < 10 ? "0" : "") + (total % 60)
   }
 
-  // 250ms keeps the sine-wave seek bar stepping smoothly. Gated on the popup
-  // plus an active player only - not on isPlaying, which some players report
-  // stale (Chromium "Stopped" while audio still flows) and which would stall
-  // the timeline at the last known position.
+  // 250ms keeps both the sine-wave seek bar and synced lyrics stepping
+  // smoothly. Gated on the popup or lyrics strip plus an active player only -
+  // not on isPlaying, which some players report stale (Chromium "Stopped"
+  // while audio still flows) and which would stall the timeline.
   Timer {
     interval: 250
-    running: root.popupOpen && root.activePlayer
+    running: (root.popupOpen || root.lyricsOpen) && root.activePlayer
     repeat: true
-    onTriggered: root.syncTrackPosition()
+    onTriggered: {
+      root.syncTrackPosition()
+      if (root.lyricsOpen) root.updateLyricIndex()
+    }
   }
 
   function sourceBadgeColor(player) {
@@ -534,45 +554,295 @@ BarWidget {
     return root.visualizerColor
   }
 
-  function openLyrics() {
-    if (!root.title || !root.activePlayer) return
-    Quickshell.execDetached(["omarchy-shell", root.lyricsModuleName, "toggle"])
+  // ------------------------------------------------------------------
+  // Built-in Synced Lyrics (LRCLIB, fetched only when explicitly opened)
+  // ------------------------------------------------------------------
+  property bool lyricsOpen: false
+  readonly property bool lyricsPanelOpen: root.lyricsOpen
+  readonly property bool lyricsShown: root.lyricsOpen && (!root.bar || !root.bar.vertical)
+  readonly property color lyricColor: root.bar ? root.bar.barForeground : Commons.Color.foreground
+  readonly property string lyricsTrackKey: root.artist + "\n" + root.title
+
+  property string lyricsRequestKey: ""
+  property bool lyricsIgnoreNextExit: false
+  property string lyricsStatus: ""
+  property string lookupStage: ""
+  property var searchCandidates: []
+  property var fallbackRecord: null
+  property var lyricLines: []
+  property var lyricTimes: []
+  property var currentLyricWords: []
+  property int currentLyricIndex: -1
+  property real lyricWordProgress: 0
+
+  function toggleLyrics() {
+    if (!lyricsOpen) {
+      if (!root.title || !root.activePlayer) return
+      noLyricsAutoClose.stop()
+    }
+    lyricsOpen = !lyricsOpen
   }
 
-  // Whether the lyrics panel is currently showing, used to light the mic.
-  //
-  // This cannot be read from the panel directly. It is a separate plugin, and
-  // the bar host deliberately scopes its widget lookup to the calling plugin:
-  //
-  //   _moduleWidgets: function(requestedId) {
-  //     return String(requestedId || "") === String(moduleName || "")
-  //       ? root.moduleWidgets(moduleName) : []
-  //   }                                    - plugins/bar/Bar.qml
-  //
-  // so bar.moduleWidgets("...tide-lyrics") returns [] here (verified live).
-  // The companion therefore pushes its state to us instead, over the same
-  // omarchy-shell IPC we use to toggle it - see setLyricsOpen in the flow
-  // handler above, and reportLyricsState in the companion.
-  //
-  // Mirroring our own clicks into this bool instead would drift out of sync:
-  // the panel closes itself on a 1.6s timer when LRCLIB has nothing for the
-  // track, which would strand a lit mic over a panel that is already gone.
-  readonly property string lyricsModuleName: "io.github.elliotalien.tide-lyrics"
-  property bool lyricsPanelOpen: false
+  function openLyrics() {
+    if (!root.lyricsOpen && (!root.title || !root.activePlayer)) return
+    root.broadcast("toggleLyrics")
+  }
 
-  function setLyricsPanelOpen(open) {
-    var items = (bar && typeof bar.moduleWidgets === "function")
-      ? bar.moduleWidgets(moduleName) : [root]
-    for (var i = 0; i < items.length; i++) {
-      if (items[i]) items[i].lyricsPanelOpen = open
+  Process {
+    id: lyricsProcess
+    stdout: StdioCollector {
+      id: lyricsOutput
+      waitForEnd: true
     }
   }
 
-  // Pushes only arrive while both widgets are alive, so a hot reload of this
-  // file can leave the bool stale. Ask for a fresh report whenever the player
-  // popup opens - that is the only time the mic is on screen.
-  function requestLyricsReport() {
-    Quickshell.execDetached(["omarchy-shell", root.lyricsModuleName, "report"])
+  function beginLyricsCurl(url) {
+    if (lyricsProcess.running) {
+      root.lyricsIgnoreNextExit = true
+      lyricsProcess.running = false
+    }
+    lyricsProcess.command = [
+      "curl", "-fsSL", "--max-time", "8", "--proto", "=https",
+      "--max-filesize", "2097152",
+      "-A", "Tide-lyrics/1.0 (Omarchy shell bar widget)",
+      "--retry", "2", "--retry-delay", "1", "--retry-max-time", "12",
+      url
+    ]
+    lyricsProcess.running = true
+  }
+
+  function beginExactLyricsLookup() {
+    root.lookupStage = "get"
+    beginLyricsCurl("https://lrclib.net/api/get?artist_name=" + encodeURIComponent(root.artist)
+      + "&track_name=" + encodeURIComponent(root.title))
+  }
+
+  function beginSearchLyricsLookup() {
+    var next = root.searchCandidates.length > 0 ? root.searchCandidates.shift() : ""
+    if (next) {
+      root.lookupStage = "search"
+      beginLyricsCurl("https://lrclib.net/api/search?track_name=" + encodeURIComponent(next))
+      return
+    }
+    if (root.fallbackRecord) {
+      var record = root.fallbackRecord
+      root.fallbackRecord = null
+      root.applyLyricRecord(record)
+      return
+    }
+    root.lyricsStatus = "Lyrics are unavailable for this track."
+    noLyricsAutoClose.restart()
+  }
+
+  function bestLyricRecord(records) {
+    if (!records || records.length === 0) return null
+    var best = null
+    var bestScore = null
+    for (var i = 0; i < records.length; i++) {
+      var record = records[i]
+      if (!record) continue
+      var hasSynced = String(record.syncedLyrics || "").trim() !== ""
+      var hasPlain = String(record.plainLyrics || "").trim() !== ""
+      if (!hasSynced && !hasPlain) continue
+      var duration = Number(record.duration)
+      var delta = (root.trackLength > 0 && isFinite(duration) && duration > 0)
+        ? Math.abs(duration - root.trackLength) : 600
+      var score
+      if (delta <= 15) score = hasSynced ? delta : 500 + delta
+      else score = (hasSynced ? 1000 : 1500) + Math.min(delta, 600)
+      if (MediaModel.artistNamesMatch(record.artistName, root.artist)) score -= 250
+      if (bestScore === null || score < bestScore) {
+        bestScore = score
+        best = record
+      }
+    }
+    return best
+  }
+
+  function applyLyricRecord(record) {
+    var MAX_LYRIC_LINES = 2000
+    var synced = String(record.syncedLyrics || "").trim()
+    root.lyricLines = []
+    root.lyricTimes = []
+    root.currentLyricWords = []
+    root.currentLyricIndex = -1
+    root.lyricWordProgress = 0
+    if (synced) {
+      var timestampPattern = /^\s*\[(\d+):(\d{2})(?:[.:](\d{1,3}))?\]/
+      var entries = []
+      synced.split(/\r?\n/).forEach(function(line) {
+        if (entries.length >= MAX_LYRIC_LINES) return
+        var rest = line
+        var times = []
+        var match = rest.match(timestampPattern)
+        while (match) {
+          var fraction = match[3] ? Number("0." + match[3]) : 0
+          times.push(Number(match[1]) * 60 + Number(match[2]) + fraction)
+          rest = rest.substring(match[0].length)
+          match = rest.match(timestampPattern)
+        }
+        var text = MediaModel.capText(rest.trim(), 512)
+        if (times.length === 0 || !text) return
+        for (var i = 0; i < times.length && entries.length < MAX_LYRIC_LINES; i++) {
+          entries.push({ time: times[i], text: text })
+        }
+      })
+      entries.sort(function(a, b) { return a.time - b.time })
+      for (var e = 0; e < entries.length; e++) {
+        root.lyricTimes.push(entries[e].time)
+        root.lyricLines.push(entries[e].text)
+      }
+    }
+    if (root.lyricLines.length === 0) {
+      var plain = String(record.plainLyrics || "").trim()
+      root.lyricLines = plain
+        ? plain.split(/\r?\n/)
+            .map(function(line) { return MediaModel.capText(line.trim(), 512) })
+            .filter(function(line) { return line !== "" })
+            .slice(0, MAX_LYRIC_LINES)
+        : []
+    }
+    root.lyricsStatus = root.lyricLines.length > 0 ? "" : "Lyrics are unavailable for this track."
+    if (root.lyricLines.length === 0) noLyricsAutoClose.restart()
+    root.updateLyricIndex()
+  }
+
+  function loadLyrics(isTrackChange) {
+    if (!root.title || !root.activePlayer) {
+      root.lyricLines = []
+      root.lyricTimes = []
+      root.currentLyricWords = []
+      root.currentLyricIndex = -1
+      root.lyricWordProgress = 0
+      root.lyricsStatus = ""
+      noLyricsAutoClose.stop()
+      root.lyricsOpen = false
+      return
+    }
+    root.lyricsRequestKey = root.lyricsTrackKey
+    noLyricsAutoClose.stop()
+    root.lyricsStatus = "Loading lyrics..."
+    var signature = MediaModel.trackSignature(root.activePlayer)
+    var sameTrack = signature === root.positionSyncSignature
+    var reading = root.readMprisPosition()
+    var seed = sameTrack ? (reading >= 0 ? reading : root.trackPosition)
+      : (isTrackChange ? 0 : (reading >= 0 ? reading : 0))
+    root.positionSyncSignature = signature
+    root.reseedPositionSync(seed)
+    root.trackPosition = root.positionSync.position
+    root.lyricLines = []
+    root.lyricTimes = []
+    root.currentLyricWords = []
+    root.currentLyricIndex = -1
+    root.lyricWordProgress = 0
+    root.fallbackRecord = null
+    root.searchCandidates = MediaModel.lyricsQueryCandidates(root.title)
+    root.beginExactLyricsLookup()
+  }
+
+  onLyricsOpenChanged: {
+    if (lyricsOpen) {
+      loadLyrics(false)
+    } else {
+      noLyricsAutoClose.stop()
+      if (lyricsProcess.running) {
+        root.lyricsIgnoreNextExit = true
+        lyricsProcess.running = false
+      }
+    }
+  }
+  onLyricsTrackKeyChanged: if (lyricsOpen) loadLyrics(true)
+
+  function updateLyricIndex() {
+    if (lyricLines.length === 0) return
+    var timed = lyricTimes.length === lyricLines.length && lyricTimes.length > 0
+    if (!timed && !(trackLength > 0)) {
+      if (currentLyricIndex !== 0) {
+        currentLyricIndex = 0
+        currentLyricWords = String(lyricLines[0] || "").trim().split(/\s+/).filter(function(word) { return word !== "" })
+      }
+      lyricWordProgress = 0
+      return
+    }
+    var nextIndex = -1
+    var progress = 0
+    if (timed) {
+      for (var i = 0; i < lyricTimes.length; i++) {
+        if (trackPosition >= lyricTimes[i]) nextIndex = i
+        else break
+      }
+      nextIndex = Math.max(0, nextIndex)
+      var start = lyricTimes[nextIndex]
+      var end = nextIndex + 1 < lyricTimes.length ? lyricTimes[nextIndex + 1]
+        : (trackLength > start ? trackLength : start + 10)
+      progress = end > start ? Math.max(0, Math.min(1, (trackPosition - start) / (end - start))) : 0
+    } else {
+      nextIndex = Math.min(lyricLines.length - 1, Math.floor((trackPosition / trackLength) * lyricLines.length))
+      var lineDuration = trackLength / lyricLines.length
+      progress = lineDuration > 0 ? (trackPosition % lineDuration) / lineDuration : 0
+    }
+    if (nextIndex !== currentLyricIndex) {
+      currentLyricIndex = nextIndex
+      currentLyricWords = String(lyricLines[nextIndex] || "").trim().split(/\s+/).filter(function(word) { return word !== "" })
+    }
+    lyricWordProgress = progress
+  }
+
+  Timer {
+    id: noLyricsAutoClose
+    interval: 1600
+    onTriggered: root.lyricsOpen = false
+  }
+
+  onCurrentLyricIndexChanged: {
+    lyricText.x = 0
+    if (lyricScroll.running) lyricScroll.restart()
+  }
+
+  Connections {
+    target: lyricsProcess
+    function onExited(exitCode) {
+      if (root.lyricsIgnoreNextExit) {
+        root.lyricsIgnoreNextExit = false
+        return
+      }
+      if (!root.lyricsOpen || root.lyricsRequestKey !== root.lyricsTrackKey) return
+
+      var payload = null
+      if (exitCode === 0) {
+        try { payload = JSON.parse(lyricsOutput.text || "") }
+        catch (error) { payload = null }
+      }
+
+      if (root.lookupStage === "get") {
+        var record = (payload && typeof payload === "object" && !Array.isArray(payload)) ? payload : null
+        var duration = record ? Number(record.duration) : NaN
+        var hasText = record && (String(record.syncedLyrics || "").trim() !== ""
+          || String(record.plainLyrics || "").trim() !== "")
+        var aligned = hasText && (root.trackLength <= 0 || !isFinite(duration) || duration <= 0
+          || Math.abs(duration - root.trackLength) <= 5)
+        if (aligned) { root.applyLyricRecord(record); return }
+        if (hasText) root.fallbackRecord = record
+        root.beginSearchLyricsLookup()
+        return
+      }
+
+      var records = Array.isArray(payload) ? payload : []
+      var best = root.bestLyricRecord(records)
+      if (best) { root.applyLyricRecord(best); return }
+      root.beginSearchLyricsLookup()
+    }
+  }
+
+  function lyricMarkup() {
+    var words = currentLyricWords || []
+    var completed = lyricWordProgress * words.length
+    return words.map(function(word, index) {
+      var safeWord = String(word).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;").replace(/\"/g, "&quot;")
+      var color = index < completed ? Util.alpha(Commons.Color.accent, 0.3) : Commons.Color.accent
+      return "<font color=\"" + color + "\">" + safeWord + "</font>"
+    }).join(" ")
   }
 
   readonly property bool hasMedia: activePlayer !== null && (Boolean(title) || Boolean(isPlaying) || Boolean(activePlayer.trackTitle || activePlayer.trackArtist))
@@ -704,8 +974,7 @@ BarWidget {
   // closed interval would be added back in one jump.
   onPopupOpenChanged: {
     if (!popupOpen) return
-    requestLyricsReport()
-    reseedPositionSync(trackPosition)
+    if (!root.lyricsOpen) reseedPositionSync(trackPosition)
   }
   property bool isMinimized: false
   function close() { popupOpen = false }
@@ -802,7 +1071,7 @@ BarWidget {
   }
 
   visible: true
-  implicitWidth: pill.width + Style.space(8)
+  implicitWidth: pill.width + Style.space(8) + (root.lyricsShown ? Style.space(306) : 0)
   implicitHeight: barSize
 
   Behavior on implicitWidth {
@@ -1180,10 +1449,100 @@ BarWidget {
     onExited: if (root.bar) root.bar.hideTooltip(root)
   }
 
+  // Built-in Synced Lyrics Strip beside the media capsule
+  Item {
+    id: lyricsStrip
+    anchors.left: pill.right
+    anchors.leftMargin: root.lyricsShown ? Style.space(6) : 0
+    anchors.verticalCenter: parent.verticalCenter
+    width: root.lyricsShown ? Style.space(300) : 0
+    height: parent.height
+    visible: width > 0
+    clip: true
+
+    Behavior on width {
+      NumberAnimation { duration: Style.duration(250); easing.type: Easing.OutCubic }
+    }
+
+    Item {
+      anchors.fill: parent
+      anchors.leftMargin: Style.space(8)
+      anchors.rightMargin: Style.space(8)
+      clip: true
+
+      Item {
+        id: lyricViewport
+        anchors.fill: parent
+        visible: root.lyricsStatus === "" && root.currentLyricIndex >= 0
+        opacity: visible ? 1 : 0
+        scale: visible ? 1 : 0.96
+        Behavior on opacity { NumberAnimation { duration: Style.duration(260); easing.type: Easing.InOutQuad } }
+        Behavior on scale { NumberAnimation { duration: Style.duration(260); easing.type: Easing.InOutQuad } }
+
+        Text {
+          id: lyricText
+          x: 0
+          height: parent.height
+          width: Math.max(parent.width, implicitWidth)
+          anchors.verticalCenter: parent.verticalCenter
+          text: root.lyricMarkup()
+          textFormat: Text.RichText
+          horizontalAlignment: Text.AlignLeft
+          verticalAlignment: Text.AlignVCenter
+          wrapMode: Text.NoWrap
+          color: root.lyricColor
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          font.bold: true
+        }
+
+        SequentialAnimation {
+          id: lyricScroll
+          running: root.lyricsShown && root.visible && !root.underFullscreen && !Style.reduceMotion
+            && (!root.bar || (!root.bar.barHidden && !root.bar.sessionLocked))
+            && lyricText.width > lyricViewport.width
+          loops: Animation.Infinite
+          onRunningChanged: if (!running) lyricText.x = 0
+
+          PauseAnimation { duration: Style.duration(1100) }
+          NumberAnimation {
+            target: lyricText
+            property: "x"
+            to: -(lyricText.width - lyricViewport.width)
+            duration: Style.duration(Math.max(1800, (lyricText.width - lyricViewport.width) * 28))
+            easing.type: Easing.Linear
+          }
+          PauseAnimation { duration: Style.duration(800) }
+          NumberAnimation {
+            target: lyricText
+            property: "x"
+            to: 0
+            duration: Style.duration(450)
+            easing.type: Easing.OutQuad
+          }
+        }
+      }
+
+      Text {
+        anchors.fill: parent
+        visible: root.lyricsStatus !== ""
+        textFormat: Text.PlainText
+        text: root.lyricsStatus.indexOf("unavailable") !== -1
+          ? "No lyrics"
+          : (root.lyricsStatus || "Loading lyrics...")
+        color: Qt.darker(root.lyricColor, 1.2)
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Style.font.bodySmall
+        verticalAlignment: Text.AlignVCenter
+        elide: Text.ElideRight
+      }
+    }
+  }
+
   // Dedicated Floating Player & Source Selection Window
   PopupCard {
     id: popup
-    anchorItem: root
+    anchorItem: pill
     bar: root.bar
     owner: root
     open: root.popupOpen

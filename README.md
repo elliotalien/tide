@@ -11,7 +11,7 @@
 
 </div>
 
-Tide lives in your bar as a small, living waveform: it breathes with the music, opens into a full player when you click it, and can hand the current track's lyrics to a second, independently positioned widget. It talks to any MPRIS player and reads real PipeWire peak levels, so the animation follows what you actually hear rather than a fixed loop.
+Tide lives in your bar as a small, living waveform: it breathes with the music, opens into a full player when you click it, and expands a synced-lyrics strip beside the capsule on demand. It talks to any MPRIS player and reads real PipeWire peak levels, so the animation follows what you actually hear rather than a fixed loop.
 
 <div align="center">
   <img src="preview.webp" alt="Tide player popup open over the Omarchy desktop, with the bar capsule showing the current track" width="860">
@@ -23,22 +23,32 @@ Tide lives in your bar as a small, living waveform: it breathes with the music, 
 |---|---|
 | 🌊 **Five visualizer modes** | `wave`, `bars`, `dots`, `particles` and `pulse`, all driven by the active player's live audio level. |
 | 🎛 **Floating player** | Album-art backdrop, seekable waveform, transport controls, per-app volume vial and a source switcher that hands playback over when you change players. |
-| 🎤 **Synced lyrics** | A companion bar widget fetching from LRCLIB: duration-ranked matching, per-word highlighting, multi-timestamp LRC support, automatic fold-away when no lyrics exist. |
+| 🎤 **Built-in synced lyrics** | Collapsible bar strip fetching from LRCLIB only when you open it: duration-ranked matching, per-word highlighting, multi-timestamp LRC support, automatic fold-away when no lyrics exist. |
 | 💾 **Persistent settings** | Visualizer mode and text visibility are stored per widget in `~/.config/omarchy/shell.json` and survive restarts. |
-| 🔌 **Scriptable** | Every action is reachable over IPC — transport, volume, source switching, visualizer mode. |
+| 🔌 **Scriptable** | Every action is reachable over `omarchy-shell` IPC — transport, volume, source switching, visualizer mode, and lyrics toggle. |
 | 🩹 **Honest audio levels** | When a stream exposes no usable channel map (Spotify), the meter falls back to the default sink monitor instead of freezing at zero — and stays off on Bluetooth to avoid A2DP→HFP profile switching. |
 
 ## 🚀 Install
 
 ```bash
-# 1. Clone and enable the plugin
 omarchy plugin add https://github.com/elliotalien/tide --enable
-
-# 2. Install the Tide Lyrics companion (the plugin manager only clones)
-~/.config/omarchy/plugins/io.github.elliotalien.tide/install.sh
 ```
 
-The installer validates both manifests, places **Tide** and **Tide Lyrics** in your bar, installs the `omarchy-flow` terminal helper and disables the stock `omarchy.media` widget so the two services don't compete.
+No post-install script is needed. Omarchy clones Tide, validates its manifest, places it in your bar, and automatically replaces the stock `omarchy.media` widget (because `manifest.json` declares `"clonedFrom": "omarchy.media"`).
+
+### Update
+
+```bash
+omarchy plugin update io.github.elliotalien.tide
+```
+
+### Uninstall
+
+```bash
+omarchy plugin remove io.github.elliotalien.tide
+```
+
+Omarchy automatically removes Tide from the bar and restores the stock `omarchy.media` widget. The artwork cache (`~/.cache/omarchy/tide/`) is left behind and can be removed anytime.
 
 ## 📋 Requirements
 
@@ -46,27 +56,9 @@ The installer validates both manifests, places **Tide** and **Tide Lyrics** in y
 |---|---|
 | **Omarchy** with Quickshell 0.3.x | The shell plugin API Tide is built against |
 | **PipeWire** | Per-app volume and the audio-level meter |
-| `curl` | Fetching and validating cover art |
-| `python3` | Artwork validation and the `pw-record` peak fallback |
-| Network access to `lrclib.net` | The Tide Lyrics widget |
-| `mpv` *(optional)* | The installer enables mpv's MPRIS script when mpv is present |
-
-## 🗑 Uninstall
-
-```bash
-~/.config/omarchy/plugins/io.github.elliotalien.tide/uninstall.sh
-```
-
-What it does, in order:
-
-1. Moves both plugin folders to hidden, timestamped siblings (`.io.github.elliotalien.tide.bak.<timestamp>`) instead of deleting them — your edits and git history survive.
-2. Removes `~/.local/bin/omarchy-flow`, but only if that file is Tide's helper.
-3. Removes both widgets from the bar, re-adds the stock `omarchy.media` widget, and re-enables it in `disabledPlugins`. It also drops Tide's dangling `cloneSourceRestores` entry.
-4. Restarts the shell.
-
-It deliberately leaves the artwork cache (`~/.cache/omarchy/tide/`) and the `.bak.*` plugin folders behind; delete those once you're satisfied. The stock media widget is re-inserted in the `left` section (after `omarchy.workspaces`, or appended when that anchor is missing), so you may want to move it back to where it used to sit.
-
-If you already deleted the plugin folder by hand, the same result is one edit of `~/.config/omarchy/shell.json`: remove `io.github.elliotalien.tide` and `io.github.elliotalien.tide-lyrics` from `bar.layout`, re-add `{"id": "omarchy.media"}` and drop `omarchy.media` from `disabledPlugins`.
+| `curl` | Fetching cover art and on-demand LRCLIB lyrics |
+| `python3` | Local cover-art validation and the `pw-record` peak fallback |
+| Network access to `lrclib.net` | Synced lyrics (only contacted after you click the lyrics button or toggle lyrics via IPC) |
 
 ## 🎛 Usage
 
@@ -77,35 +69,28 @@ If you already deleted the plugin folder by hand, the same result is one edit of
 | **Middle click** | Play / pause |
 | **Scroll** | Previous / next track |
 
-The popup carries artwork, a click-to-seek waveform, transport buttons, a hover volume vial and one tile per detected source. The lyrics button opens **Tide Lyrics** beside it.
+The popup carries artwork, a click-to-seek waveform, transport controls, a hover volume vial and one tile per detected source. Clicking the mic button expands the built-in synced-lyrics strip beside the bar capsule.
 
 ### Terminal
 
-Change the visualizer without touching a file — the helper talks to the running shell over IPC, so it applies instantly and persists:
+Change the visualizer or toggle lyrics over Omarchy's built-in IPC — changes apply instantly and persist in `~/.config/omarchy/shell.json`:
 
 ```bash
-omarchy-flow                  # show the current mode and text setting
-omarchy-flow bars             # wave | bars | dots | particles | pulse
-omarchy-flow text off         # hide the track text, leave only the wave
+omarchy-shell flow getMode              # print current visualizer mode
+omarchy-shell flow setMode bars         # wave | bars | dots | particles | pulse (sparks = particles)
+omarchy-shell flow setShowText off      # on | off
+omarchy-shell flow toggleLyrics         # toggle the synced-lyrics strip
 ```
-
-`sparks` is accepted as an alias for `particles`.
 
 ## 📦 Project layout
 
 ```
 io.github.elliotalien.tide/
-├── BarWidget.qml          bar capsule, popup and visualizer canvases
-├── Service.qml            MPRIS + PipeWire service (single source of truth)
-├── MediaModel.js          pure helpers: matching, cleaning, artwork, lyrics queries
-├── manifest.json          plugin manifest (service + bar widget)
-├── bin/omarchy-flow       terminal helper for changing the visualizer
-├── lyrics-mic.svg         lyrics button glyph
-├── install.sh             installer, also drops the lyrics companion
-├── update.sh              syncs local checkout changes into ~/.config/omarchy/plugins/
-├── uninstall.sh           removes both plugins and restores the stock widget
-├── scripts/configure_bar.py   shared shell.json layout editor
-└── companions/synced-lyrics/  Tide Lyrics widget + manifest template
+├── BarWidget.qml     bar capsule, built-in synced-lyrics strip, popup and visualizer canvases
+├── Service.qml       MPRIS + PipeWire service (single source of truth)
+├── MediaModel.js     pure helpers: matching, cleaning, artwork, lyrics queries
+├── manifest.json     plugin manifest (service + bar widget)
+└── lyrics-mic.svg    lyrics button glyph
 ```
 
 ## 📄 License

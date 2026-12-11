@@ -5,7 +5,7 @@
   "version": "1.0.1",
   "author": "Elliot",
   "license": "MIT",
-  "description": "A PipeWire-reactive bar visualizer and media controller: flowing wave modes, floating player, source switching, per-app volume, and the companion Tide Lyrics widget.",
+  "description": "A PipeWire-reactive bar visualizer and media controller: flowing wave modes, floating player, source switching, per-app volume, and built-in synced lyrics.",
   "kinds": [
     "service",
     "bar-widget"
@@ -17,9 +17,10 @@
   },
   "barWidget": {
     "displayName": "Tide",
-    "description": "Audio-reactive media visualizer with a floating player window",
+    "description": "Audio-reactive media visualizer with a floating player window and synced lyrics",
     "category": "Media",
-    "allowMultiple": false
+    "allowMultiple": false,
+    "defaultSection": "left"
   },
   "omarchy": {
     "clonedFrom": "omarchy.media"
