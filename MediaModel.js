@@ -82,25 +82,17 @@ function isPlaybackStream(node) {
   if (!node || !node.isStream || isBlacklistedStream(node)) return false
   var p = nodeProps(node)
 
-  // 1. Filter out notification/event/alert/system sound effects
+  // 1. Filter out standard PipeWire non-media roles (notifications, system alerts, phone/comms)
   var role = capText(String(p["media.role"] || p["node.role"] || "")).toLowerCase()
-  if (role === "event" || role === "notification" || role === "alert" || role === "test" || role === "sound-effect") {
+  if (role === "event" || role === "notification" || role === "alert"
+      || role === "test" || role === "sound-effect"
+      || role === "phone" || role === "communication") {
     return false
   }
 
-  // 2. Filter out Discord & transient message notification sounds
+  // 2. Filter out transient notification/alert sound effects by generic media.name
   var mediaName = capText(String(p["media.name"] || "")).toLowerCase()
   if (mediaName.indexOf("notification") !== -1 || mediaName.indexOf("alert") !== -1 || mediaName.indexOf("message") !== -1 || mediaName.indexOf("ping") !== -1) {
-    return false
-  }
-
-  var appName = capText([
-    p["application.name"] || "",
-    p["application.process.binary"] || "",
-    node.name || ""
-  ].join(" ")).toLowerCase()
-  if ((appName.indexOf("discord") !== -1 || appName.indexOf("webrtc voiceengine") !== -1)
-      && role !== "music" && mediaName.indexOf("music") === -1) {
     return false
   }
 
@@ -296,8 +288,7 @@ function streamMatchesAnyPlayer(sNode, players) {
   return false
 }
 
-// PipeWire playback streams that do not belong to any live MPRIS player
-// (e.g. Tism Music, mpv without mpv-mpris, games, Electron/web audio apps).
+// PipeWire playback streams that do not belong to any live MPRIS player.
 function unmatchedPlaybackStreams(playbackStreams, players) {
   var streams = Array.isArray(playbackStreams) ? playbackStreams : []
   var out = []
@@ -314,14 +305,18 @@ function unmatchedPlaybackStreams(playbackStreams, players) {
   return out
 }
 
+function escapeRegExp(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
 function isGenericStreamMediaName(mediaName, appName) {
   var m = sanitizeText(mediaName).toLowerCase()
   if (!m) return true
   if (appName && m === sanitizeText(appName).toLowerCase()) return true
   return m === "music" || m === "audio" || m === "audiostream" || m === "audio stream"
     || m === "playback" || m === "playstream" || m === "output" || m === "stream"
-    || m === "sound" || m === "media" || m === "video" || m === "alSA playback"
-    || m === "alsa playback" || m === "audioipcserver"
+    || m === "sound" || m === "media" || m === "video" || m === "alsa playback"
+    || m === "audioipcserver"
 }
 
 function streamDisplayInfo(node) {
@@ -341,7 +336,14 @@ function streamDisplayInfo(node) {
   var artist = ""
 
   if (!isGenericStreamMediaName(rawMedia, rawApp)) {
-    var stripped = rawMedia.replace(/\s*[-—|]\s*(?:mpv|vlc|celluloid)$/i, "")
+    // Dynamically strip a trailing " - <appName>" suffix using the stream's own name.
+    var stripped = rawMedia
+    var namesToStrip = [sanitizeText(rawApp), appClean]
+    for (var i = 0; i < namesToStrip.length; i++) {
+      var nm = namesToStrip[i]
+      if (!nm) continue
+      stripped = stripped.replace(new RegExp("\\s*[-—|]\\s*" + escapeRegExp(nm) + "$", "i"), "")
+    }
     title = cleanTitle(stripped, appClean) || sanitizeText(stripped)
     artist = appClean
   } else {

@@ -30,9 +30,8 @@ Item {
     return list
   }
 
-  // Non-MPRIS PipeWire playback streams (e.g. Tism Music, mpv without mpv-mpris,
-  // games, Electron/web audio apps) monitored by peak level so Tide detects and
-  // reacts to ANY audio or video app producing sound, not just MPRIS players.
+  // Any non-MPRIS PipeWire playback stream monitored dynamically by peak level
+  // so Tide reacts to every audio/video app without app-specific hardcoding.
   readonly property var unmatchedPlaybackStreams: MediaModel.unmatchedPlaybackStreams(playbackStreams, players)
   readonly property var unmatchedPeakStreams: {
     var out = []
@@ -52,7 +51,7 @@ Item {
       enabled: true
       onPeakChanged: {
         if (peak > 0.002 && !root.mprisIsPlaying) {
-          root.noteActiveUnmatchedStream(modelData)
+          root.refreshLoudestUnmatchedStream()
         }
       }
     }
@@ -70,9 +69,20 @@ Item {
   property var activeStreamNode: null
   property bool activeStreamPlaying: false
 
-  function noteActiveUnmatchedStream(node) {
-    if (!node) return
-    root.activeStreamNode = node
+  // Always pick the loudest active non-MPRIS stream so a quiet background
+  // stream cannot steal focus from an actively playing app.
+  function refreshLoudestUnmatchedStream() {
+    var bestNode = null
+    var bestPeak = 0.002
+    for (var i = 0; i < unmatchedMonitors.count; i++) {
+      var obj = unmatchedMonitors.objectAt(i)
+      if (obj && obj.node && obj.peak > bestPeak) {
+        bestPeak = obj.peak
+        bestNode = obj.node
+      }
+    }
+    if (!bestNode) return
+    root.activeStreamNode = bestNode
     root.activeStreamPlaying = true
     unmatchedStreamHoldTimer.restart()
   }

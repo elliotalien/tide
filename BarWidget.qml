@@ -367,8 +367,7 @@ BarWidget {
   }
   readonly property var sourcePlayers: mediaService && mediaService.sourcePlayers && mediaService.sourcePlayers.length > 0 ? mediaService.sourcePlayers : fallbackPlayers
   // Prefer mediaService.isPlaying when the service is present: it covers both
-  // MPRIS players (including stale-Stopped browser streams) and active non-MPRIS
-  // PipeWire audio/video streams (e.g. Tism Music, mpv without mpv-mpris).
+  // MPRIS players and any active non-MPRIS PipeWire playback stream.
   readonly property bool isPlaying: {
     if (mediaService) return Boolean(mediaService.isPlaying)
     return (activePlayer && activePlayer.isPlaying) || false
