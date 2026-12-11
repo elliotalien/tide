@@ -94,8 +94,13 @@ function isPlaybackStream(node) {
     return false
   }
 
-  var appName = capText(String(p["application.name"] || p["application.process.binary"] || "")).toLowerCase()
-  if (appName.indexOf("discord") !== -1 && role !== "music" && mediaName.indexOf("music") === -1) {
+  var appName = capText([
+    p["application.name"] || "",
+    p["application.process.binary"] || "",
+    node.name || ""
+  ].join(" ")).toLowerCase()
+  if ((appName.indexOf("discord") !== -1 || appName.indexOf("webrtc voiceengine") !== -1)
+      && role !== "music" && mediaName.indexOf("music") === -1) {
     return false
   }
 
