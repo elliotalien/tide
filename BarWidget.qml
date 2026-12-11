@@ -353,21 +353,24 @@ BarWidget {
     return fallback
   }
 
+  readonly property bool usingStreamFallback: Boolean(mediaService && mediaService.usingStreamFallback)
+
   // Reading mediaService.activePlayer is a direct QML property access — QML tracks
   // it as a dependency and re-evaluates when the service's activePlayer changes.
-  // The fallback reads Mpris.players.values directly so isPlaying changes still propagate.
+  // While a non-MPRIS PipeWire stream is active (usingStreamFallback), activePlayer
+  // is null so MPRIS-only controls (seek, transport, cover art) stay clear while
+  // title, volume, and the live FFT visualizer follow the active stream.
   readonly property var activePlayer: {
+    if (usingStreamFallback) return null
     if (mediaService && mediaService.activePlayer) return mediaService.activePlayer
     return findFallbackActivePlayer()
   }
   readonly property var sourcePlayers: mediaService && mediaService.sourcePlayers && mediaService.sourcePlayers.length > 0 ? mediaService.sourcePlayers : fallbackPlayers
-  // Prefer mediaService.isPlaying when the service backs the current activePlayer: it
-  // also treats a player as playing when its PipeWire stream is actively flowing even
-  // if MPRIS's own PlaybackStatus is stale (e.g. Chromium reporting "Stopped" while a
-  // tab still has an unmuted, uncorked audio stream). The no-service fallback path has
-  // no PipeWire correlation available, so it stays on raw MPRIS state.
+  // Prefer mediaService.isPlaying when the service is present: it covers both
+  // MPRIS players (including stale-Stopped browser streams) and active non-MPRIS
+  // PipeWire audio/video streams (e.g. Tism Music, mpv without mpv-mpris).
   readonly property bool isPlaying: {
-    if (mediaService && mediaService.activePlayer) return Boolean(mediaService.isPlaying)
+    if (mediaService) return Boolean(mediaService.isPlaying)
     return (activePlayer && activePlayer.isPlaying) || false
   }
 
@@ -815,7 +818,7 @@ BarWidget {
     }).join(" ")
   }
 
-  readonly property bool hasMedia: activePlayer !== null && (Boolean(title) || Boolean(isPlaying) || Boolean(activePlayer.trackTitle || activePlayer.trackArtist))
+  readonly property bool hasMedia: usingStreamFallback || (activePlayer !== null && (Boolean(title) || Boolean(isPlaying) || Boolean(activePlayer.trackTitle || activePlayer.trackArtist)))
   readonly property string playIcon: isPlaying ? "󰏤" : "󰐊"
   
   readonly property string title: {
@@ -928,9 +931,16 @@ BarWidget {
 
   readonly property string artworkSource: root.artUrl !== ""
     ? root.artUrl
-    : "file://" + root.artworkCachePath
+    : (root.usingStreamFallback ? "" : "file://" + root.artworkCachePath)
   property string displayedArtworkSource: ""
   property string previousArtworkSource: ""
+
+  onUsingStreamFallbackChanged: {
+    if (root.usingStreamFallback) {
+      root.displayedArtworkSource = ""
+      root.previousArtworkSource = ""
+    }
+  }
 
   onArtUrlChanged: {
     if (root.artUrl === "" || root.artUrl === root.displayedArtworkSource) return
@@ -995,10 +1005,14 @@ BarWidget {
   }
 
   function sourceName(player) {
+    if (!player && root.usingStreamFallback && mediaService && mediaService.streamSourceName)
+      return mediaService.streamSourceName
     return MediaModel.sourceName(player)
   }
 
   function sourceIcon(player) {
+    if (!player && root.usingStreamFallback && mediaService && mediaService.streamIcon)
+      return mediaService.streamIcon
     return MediaModel.sourceIcon(player)
   }
 

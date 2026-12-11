@@ -281,6 +281,79 @@ function matchingActiveStreams(player, playbackStreams) {
   return out
 }
 
+function streamMatchesAnyPlayer(sNode, players) {
+  if (!sNode || !Array.isArray(players)) return false
+  for (var i = 0; i < players.length; i++) {
+    var p = players[i]
+    if (!p || isProxyPlayer(p)) continue
+    if (streamMatchesPlayer(p, sNode)) return true
+  }
+  return false
+}
+
+// PipeWire playback streams that do not belong to any live MPRIS player
+// (e.g. Tism Music, mpv without mpv-mpris, games, Electron/web audio apps).
+function unmatchedPlaybackStreams(playbackStreams, players) {
+  var streams = Array.isArray(playbackStreams) ? playbackStreams : []
+  var out = []
+  for (var i = 0; i < streams.length; i++) {
+    var sNode = streams[i]
+    if (!sNode) continue
+    var p = nodeProps(sNode)
+    var isCorked = p["pulse.corked"] === "true" || p["pulse.corked"] === true
+    var isMuted = sNode.audio && sNode.audio.muted
+    if (isCorked || isMuted) continue
+    if (streamMatchesAnyPlayer(sNode, players)) continue
+    out.push(sNode)
+  }
+  return out
+}
+
+function isGenericStreamMediaName(mediaName, appName) {
+  var m = sanitizeText(mediaName).toLowerCase()
+  if (!m) return true
+  if (appName && m === sanitizeText(appName).toLowerCase()) return true
+  return m === "music" || m === "audio" || m === "audiostream" || m === "audio stream"
+    || m === "playback" || m === "playstream" || m === "output" || m === "stream"
+    || m === "sound" || m === "media" || m === "video" || m === "alSA playback"
+    || m === "alsa playback" || m === "audioipcserver"
+}
+
+function streamDisplayInfo(node) {
+  if (!node) return null
+  var p = nodeProps(node)
+  var rawApp = String(p["application.name"] || node.description || p["application.process.binary"] || node.name || "Audio")
+  var rawMedia = String(p["media.name"] || "")
+  var binary = String(p["application.process.binary"] || "")
+  var synthetic = {
+    identity: rawApp,
+    desktopEntry: String(p["application.icon_name"] || binary || ""),
+    trackTitle: rawMedia
+  }
+  var platform = detectPlatform(synthetic)
+  var appClean = sanitizeText(platform.name || rawApp)
+  var title = ""
+  var artist = ""
+
+  if (!isGenericStreamMediaName(rawMedia, rawApp)) {
+    var stripped = rawMedia.replace(/\s*[-—|]\s*(?:mpv|vlc|celluloid)$/i, "")
+    title = cleanTitle(stripped, appClean) || sanitizeText(stripped)
+    artist = appClean
+  } else {
+    title = appClean
+    artist = ""
+  }
+
+  return {
+    title: title || "Audio Playing",
+    artist: artist,
+    identity: appClean,
+    desktopEntry: sanitizeText(p["application.icon_name"] || binary || ""),
+    sourceName: appClean,
+    icon: platform.icon || "󰝚"
+  }
+}
+
 function playerHasActiveStream(player, playbackStreams) {
   if (!player) return false
   var pLabel = playerAppLabel(player)
@@ -951,6 +1024,9 @@ if (typeof module !== "undefined") {
     playerHasActiveStream: playerHasActiveStream,
     findPlayerStream: findPlayerStream,
     matchingActiveStreams: matchingActiveStreams,
+    streamMatchesAnyPlayer: streamMatchesAnyPlayer,
+    unmatchedPlaybackStreams: unmatchedPlaybackStreams,
+    streamDisplayInfo: streamDisplayInfo,
     playerKey: playerKey,
     playerCanonicalKey: playerCanonicalKey,
     trackSignature: trackSignature,

@@ -30,8 +30,95 @@ Item {
     return list
   }
 
-  // Per-app volume: the PipeWire stream node correlated to the active player, if any.
-  readonly property var activePlayerStream: activePlayer ? MediaModel.findPlayerStream(activePlayer, playbackStreams) : null
+  // Non-MPRIS PipeWire playback streams (e.g. Tism Music, mpv without mpv-mpris,
+  // games, Electron/web audio apps) monitored by peak level so Tide detects and
+  // reacts to ANY audio or video app producing sound, not just MPRIS players.
+  readonly property var unmatchedPlaybackStreams: MediaModel.unmatchedPlaybackStreams(playbackStreams, players)
+  readonly property var unmatchedPeakStreams: {
+    var out = []
+    for (var i = 0; i < unmatchedPlaybackStreams.length; i++) {
+      var n = unmatchedPlaybackStreams[i]
+      if (n && MediaModel.hasReadableChannels(n)) out.push(n)
+    }
+    return out
+  }
+
+  Instantiator {
+    id: unmatchedMonitors
+    model: root.unmatchedPeakStreams
+    delegate: PwNodePeakMonitor {
+      required property var modelData
+      node: modelData
+      enabled: true
+      onPeakChanged: {
+        if (peak > 0.002 && !root.mprisIsPlaying) {
+          root.noteActiveUnmatchedStream(modelData)
+        }
+      }
+    }
+  }
+
+  readonly property real unmatchedAudioLevel: {
+    var maxPeak = 0
+    for (var i = 0; i < unmatchedMonitors.count; i++) {
+      var obj = unmatchedMonitors.objectAt(i)
+      if (obj) maxPeak = Math.max(maxPeak, obj.peak)
+    }
+    return Math.max(0, Math.min(1, maxPeak))
+  }
+
+  property var activeStreamNode: null
+  property bool activeStreamPlaying: false
+
+  function noteActiveUnmatchedStream(node) {
+    if (!node) return
+    root.activeStreamNode = node
+    root.activeStreamPlaying = true
+    unmatchedStreamHoldTimer.restart()
+  }
+
+  Timer {
+    id: unmatchedStreamHoldTimer
+    interval: 1800
+    repeat: false
+    onTriggered: root.activeStreamPlaying = false
+  }
+
+  onPlaybackStreamsChanged: {
+    if (!root.activeStreamNode) return
+    var stillAlive = false
+    for (var i = 0; i < playbackStreams.length; i++) {
+      if (playbackStreams[i] === root.activeStreamNode) {
+        stillAlive = true
+        break
+      }
+    }
+    if (!stillAlive) {
+      unmatchedStreamHoldTimer.stop()
+      root.activeStreamPlaying = false
+      root.activeStreamNode = null
+    }
+  }
+
+  readonly property bool mprisIsPlaying: isPlayerActive(activePlayer)
+  onMprisIsPlayingChanged: {
+    if (mprisIsPlaying) {
+      unmatchedStreamHoldTimer.stop()
+      root.activeStreamPlaying = false
+      root.activeStreamNode = null
+    }
+  }
+
+  readonly property bool usingStreamFallback: (!mprisIsPlaying && activeStreamNode !== null && activeStreamPlaying)
+    || (activePlayer === null && activeStreamNode !== null)
+  readonly property var activeStreamInfo: usingStreamFallback ? MediaModel.streamDisplayInfo(activeStreamNode) : null
+  readonly property string streamIcon: activeStreamInfo ? activeStreamInfo.icon : ""
+  readonly property string streamSourceName: activeStreamInfo ? activeStreamInfo.sourceName : ""
+
+  // Per-app volume: the PipeWire stream node correlated to the active player or stream.
+  readonly property var activePlayerStream: usingStreamFallback
+    ? activeStreamNode
+    : (activePlayer ? MediaModel.findPlayerStream(activePlayer, playbackStreams) : null)
   readonly property bool hasVolumeControl: activePlayerStream !== null && activePlayerStream.audio !== null
   readonly property real volume: hasVolumeControl ? activePlayerStream.audio.volume : 1.0
   readonly property bool muted: hasVolumeControl ? activePlayerStream.audio.muted : false
@@ -92,9 +179,13 @@ Item {
 
   readonly property real builtinAudioLevel: {
     var maxPeak = 0
-    for (var i = 0; i < audioCandidateMonitors.count; i++) {
-      var obj = audioCandidateMonitors.objectAt(i)
-      if (obj) maxPeak = Math.max(maxPeak, obj.peak)
+    if (root.usingStreamFallback) {
+      maxPeak = root.unmatchedAudioLevel
+    } else {
+      for (var i = 0; i < audioCandidateMonitors.count; i++) {
+        var obj = audioCandidateMonitors.objectAt(i)
+        if (obj) maxPeak = Math.max(maxPeak, obj.peak)
+      }
     }
     return Math.max(0, Math.min(1, maxPeak))
   }
@@ -117,7 +208,7 @@ Item {
   // On Bluetooth sinks, pw-record stays off to avoid A2DP->HFP switching and
   // PwNodePeakMonitor provides the scalar fallback.
   readonly property bool audioLevelUnreliable: audioCandidateStreams.length > 0 && peakCandidateStreams.length === 0
-  readonly property bool hasLiveAudioLevel: fallbackPeakActive || peakCandidateStreams.length > 0
+  readonly property bool hasLiveAudioLevel: fallbackPeakActive || peakCandidateStreams.length > 0 || (usingStreamFallback && unmatchedPeakStreams.length > 0)
 
   readonly property var fallbackPeakTargetNode: {
     var sink = root.audioSink
@@ -275,7 +366,7 @@ Item {
   // An explicit MPRIS "Paused" wins over any still-live PipeWire stream (Chromium
   // pauses the video instantly but leaves its tab stream open for a while); the
   // stream fallback only applies while MPRIS reports Stopped, never Paused.
-  readonly property bool isPlaying: isPlayerActive(activePlayer)
+  readonly property bool isPlaying: mprisIsPlaying || (usingStreamFallback && activeStreamPlaying)
 
   // Per-player signal connections — use Mpris.players (UntypedObjectModel) directly
   // as the Instantiator model so Qt creates one Connections delegate per player.
@@ -312,9 +403,10 @@ Item {
     }
   }
 
-  readonly property bool hasMedia: activePlayer !== null && (Boolean(title) || Boolean(artist) || isPlaying)
+  readonly property bool hasMedia: usingStreamFallback || (activePlayer !== null && (Boolean(title) || Boolean(artist) || isPlaying))
   
   readonly property string title: {
+    if (activeStreamInfo) return activeStreamInfo.title
     if (!activePlayer) return ""
     var t = activePlayer.trackTitle || (activePlayer.metadata && activePlayer.metadata["xesam:title"]) || ""
     var a = activePlayer.trackArtist || (activePlayer.metadata && activePlayer.metadata["xesam:artist"]) || ""
@@ -324,17 +416,18 @@ Item {
   }
 
   readonly property string artist: {
+    if (activeStreamInfo) return activeStreamInfo.artist
     if (!activePlayer) return ""
     var t = activePlayer.trackTitle || (activePlayer.metadata && activePlayer.metadata["xesam:title"]) || ""
     var a = activePlayer.trackArtist || (activePlayer.metadata && activePlayer.metadata["xesam:artist"]) || ""
     return MediaModel.cleanArtist(a, t, activePlayer)
   }
 
-  readonly property string album: activePlayer && activePlayer.trackAlbum ? MediaModel.cleanAlbum(activePlayer.trackAlbum) : (activePlayer && activePlayer.metadata && activePlayer.metadata["xesam:album"] ? MediaModel.cleanAlbum(activePlayer.metadata["xesam:album"]) : "")
+  readonly property string album: usingStreamFallback ? "" : (activePlayer && activePlayer.trackAlbum ? MediaModel.cleanAlbum(activePlayer.trackAlbum) : (activePlayer && activePlayer.metadata && activePlayer.metadata["xesam:album"] ? MediaModel.cleanAlbum(activePlayer.metadata["xesam:album"]) : ""))
   property string verifiedArtUrl: ""
   property int artGeneration: 0
   property int artFetchGeneration: 0
-  readonly property string rawCandidateArtUrl: activePlayer ? MediaModel.extractArtUrl(activePlayer) : ""
+  readonly property string rawCandidateArtUrl: usingStreamFallback ? "" : (activePlayer ? MediaModel.extractArtUrl(activePlayer) : "")
   readonly property string artUrl: verifiedArtUrl
   readonly property string artworkCachePath: (Quickshell.env("XDG_CACHE_HOME") || (Quickshell.env("HOME") + "/.cache")) + "/omarchy/tide/artwork.cache"
 
@@ -378,7 +471,7 @@ Item {
     }
   }
 
-  readonly property string identity: activePlayer ? MediaModel.sanitizeText(activePlayer.identity || activePlayer.desktopEntry || "") : ""
+  readonly property string identity: activeStreamInfo ? activeStreamInfo.identity : (activePlayer ? MediaModel.sanitizeText(activePlayer.identity || activePlayer.desktopEntry || "") : "")
 
   function isProxyPlayer(player) {
     return MediaModel.isProxyPlayer(player)
@@ -720,6 +813,10 @@ Item {
     var player = playerForKey(key)
     if (!player || !hasMetadata(player)) return false
 
+    unmatchedStreamHoldTimer.stop()
+    root.activeStreamPlaying = false
+    root.activeStreamNode = null
+
     // Switching sources hands playback over: pause whatever else is currently
     // playing so two players never run at once, then start the chosen source
     // if it can play.
@@ -919,6 +1016,49 @@ Item {
   PwObjectTracker { objects: root.audioSink ? [root.audioSink] : [] }
 
   function statusJson() {
+    if (root.usingStreamFallback && root.activeStreamInfo) {
+      return JSON.stringify({
+        hasPlayer: false,
+        hasMedia: true,
+        usingStreamFallback: true,
+        playing: root.activeStreamPlaying,
+        playingViaStream: root.activeStreamPlaying,
+        serviceIsPlaying: root.isPlaying,
+        audioLevel: root.audioLevel,
+        audioBass: root.audioBass,
+        audioMid: root.audioMid,
+        audioTreble: root.audioTreble,
+        audioBeat: root.audioBeat,
+        hasAudioSpectrum: root.hasAudioSpectrum,
+        activePlayerStreamFound: root.activePlayerStream !== null,
+        audioCandidateStreamCount: root.unmatchedPlaybackStreams.length,
+        peakMonitorStreamCount: root.unmatchedPeakStreams.length,
+        audioLevelUnreliable: false,
+        fallbackWanted: root.fallbackWanted,
+        bluetoothOutput: root.bluetoothOutput,
+        audioSinkName: root.audioSinkName,
+        fallbackPeakActive: root.fallbackPeakActive,
+        identity: root.activeStreamInfo.identity,
+        desktopEntry: root.activeStreamInfo.desktopEntry,
+        title: root.activeStreamInfo.title,
+        artist: root.activeStreamInfo.artist,
+        album: "",
+        artUrl: "",
+        hasVolumeControl: root.hasVolumeControl,
+        volume: root.volume,
+        muted: root.muted,
+        sinkVolume: root.sinkVolume,
+        sinkMuted: root.sinkMuted,
+        effectiveVolume: root.effectiveVolume,
+        canGoNext: false,
+        canGoPrevious: false,
+        canTogglePlaying: false,
+        position: -1,
+        length: -1,
+        mprisPlaying: false
+      })
+    }
+
     var p = selectActivePlayer()
     var playing = p ? (p.isPlaying === true) : false
     var playingViaStream = isPlayerActive(p)
