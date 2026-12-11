@@ -299,6 +299,7 @@ function streamMatchesAnyPlayer(sNode, players) {
 }
 
 // PipeWire playback streams that do not belong to any live MPRIS player.
+// Keep muted streams listed so users can still see and unmute them in the popup.
 function unmatchedPlaybackStreams(playbackStreams, players) {
   var streams = (playbackStreams && playbackStreams.length) ? playbackStreams : []
   var out = []
@@ -307,8 +308,7 @@ function unmatchedPlaybackStreams(playbackStreams, players) {
     if (!sNode) continue
     var p = nodeProps(sNode)
     var isCorked = p["pulse.corked"] === "true" || p["pulse.corked"] === true
-    var isMuted = sNode.audio && sNode.audio.muted
-    if (isCorked || isMuted) continue
+    if (isCorked) continue
     if (streamMatchesAnyPlayer(sNode, players)) continue
     out.push(sNode)
   }

@@ -50,7 +50,7 @@ Item {
       node: modelData
       enabled: true
       onPeakChanged: {
-        if (peak > 0.002 && !root.mprisIsPlaying) {
+        if (peak > 0.002 && !(modelData && modelData.audio && modelData.audio.muted) && !root.mprisIsPlaying) {
           root.refreshLoudestUnmatchedStream()
         }
       }
@@ -70,14 +70,14 @@ Item {
   property var preferredStreamNode: null
   property bool activeStreamPlaying: false
 
-  // Always pick the loudest active non-MPRIS stream so a quiet background
-  // stream cannot steal focus from an actively playing app.
+  // Always pick the loudest active unmuted non-MPRIS stream so a quiet or
+  // muted stream cannot steal focus from an actively playing app.
   function refreshLoudestUnmatchedStream() {
     var bestNode = null
     var bestPeak = 0.002
     for (var i = 0; i < unmatchedMonitors.count; i++) {
       var obj = unmatchedMonitors.objectAt(i)
-      if (obj && obj.node && obj.peak > bestPeak) {
+      if (obj && obj.node && !(obj.node.audio && obj.node.audio.muted) && obj.peak > bestPeak) {
         bestPeak = obj.peak
         bestNode = obj.node
       }
@@ -160,8 +160,61 @@ Item {
 
   function toggleMute() {
     if (!hasVolumeControl) return false
-    activePlayerStream.audio.muted = !activePlayerStream.audio.muted
+    var nextMuted = !activePlayerStream.audio.muted
+    activePlayerStream.audio.muted = nextMuted
+    if (usingStreamFallback && nextMuted) {
+      unmatchedStreamHoldTimer.stop()
+      root.activeStreamPlaying = false
+    }
     return true
+  }
+
+  function streamNodeForId(streamId) {
+    var targetId = Number(streamId)
+    if (!isFinite(targetId)) return null
+    for (var i = 0; i < playbackStreams.length; i++) {
+      if (playbackStreams[i] && Number(playbackStreams[i].id) === targetId) return playbackStreams[i]
+    }
+    return null
+  }
+
+  function streamNodeForSource(isStream, player, streamId) {
+    if (isStream) return streamNodeForId(streamId)
+    return player ? MediaModel.findPlayerStream(player, playbackStreams) : null
+  }
+
+  function setNodeVolume(node, value) {
+    if (!node || !node.audio) return false
+    if (typeof value !== "number" || !isFinite(value)) return false
+    var clamped = Math.max(0, Math.min(1, value))
+    if (node.audio.muted && clamped > 0) node.audio.muted = false
+    node.audio.volume = clamped
+    return true
+  }
+
+  function adjustNodeVolume(node, delta) {
+    if (!node || !node.audio) return false
+    return setNodeVolume(node, node.audio.volume + delta)
+  }
+
+  function toggleNodeMute(node) {
+    if (!node || !node.audio) return false
+    var nextMuted = !node.audio.muted
+    node.audio.muted = nextMuted
+    if (nextMuted && root.activeStreamNode === node) {
+      unmatchedStreamHoldTimer.stop()
+      root.activeStreamPlaying = false
+    }
+    return true
+  }
+
+  function toggleSourcePlayPause(isStream, player, streamId) {
+    if (isStream) {
+      var node = streamNodeForId(streamId)
+      return toggleNodeMute(node)
+    }
+    if (!player) return false
+    return runAction("playPause", false, playerKey(player))
   }
 
   // Live audio level for the active player, so the bar visualizer's amplitude
@@ -961,6 +1014,23 @@ Item {
   }
 
   function runAction(action, showFeedback, targetKey) {
+    // Non-MPRIS PipeWire stream active and no explicit MPRIS target:
+    // map playPause/pause/play to toggling/setting stream mute.
+    if (!targetKey && root.usingStreamFallback && root.activePlayerStream && root.activePlayerStream.audio) {
+      if (action === "playPause") return root.toggleMute()
+      if (action === "pause") {
+        root.activePlayerStream.audio.muted = true
+        unmatchedStreamHoldTimer.stop()
+        root.activeStreamPlaying = false
+        return true
+      }
+      if (action === "play") {
+        root.activePlayerStream.audio.muted = false
+        return true
+      }
+      return false
+    }
+
     var player = playerForAction(action, targetKey)
     var key = playerKey(player)
     var actionLabel = "Play/pause"

@@ -983,6 +983,10 @@ BarWidget {
   }
 
   function runAction(action, targetPlayer) {
+    if (!targetPlayer && root.usingStreamFallback && mediaService && typeof mediaService.runAction === "function") {
+      mediaService.runAction(action, false, "")
+      return
+    }
     var p = targetPlayer || activePlayer
     if (!p) return
     if (mediaService && typeof mediaService.runAction === "function") {
@@ -1944,9 +1948,10 @@ BarWidget {
           }
 
           TransportButton {
-            glyph: root.isPlaying ? "󰏤" : "󰐊"
+            glyph: (root.usingStreamFallback ? !root.muted : root.isPlaying) ? "󰏤" : "󰐊"
             primary: true
-            enabled: Boolean(root.activePlayer && (root.activePlayer.canTogglePlaying || root.activePlayer.canPlay || root.activePlayer.canPause || root.isPlaying))
+            enabled: Boolean((root.activePlayer && (root.activePlayer.canTogglePlaying || root.activePlayer.canPlay || root.activePlayer.canPause || root.isPlaying))
+              || (root.usingStreamFallback && root.hasVolumeControl))
             onActivated: root.runAction("playPause", root.activePlayer)
           }
 
@@ -2274,25 +2279,19 @@ BarWidget {
           bottomPadding: Style.space(6)
         }
 
-        // Player & Audio App Source Cards - icon tiles as a single equal-slice row.
-        Grid {
-          id: sourceGrid
+        // Per-App Mixer & Source Switcher Rows — click to switch, drag/scroll
+        // volume bar, mute, or play/pause any running app directly.
+        Column {
+          id: sourceList
           width: parent.width
-          columns: Math.max(1, root.allSources.length)
-          columnSpacing: 0
-          rowSpacing: Style.space(6)
-
-          readonly property real cardWidth: Math.floor(width / columns)
-          readonly property real cardHeight: Math.min(48, cardWidth)
+          spacing: Style.space(4)
 
           Repeater {
             model: root.allSources
 
-            Item {
+            BorderSurface {
               id: sourceRow
               required property var modelData
-              opacity: selected ? 1.0 : (sourceRow.hovered ? 1.0 : 0.9)
-              Behavior on opacity { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
 
               readonly property bool isStream: Boolean(modelData && modelData.isStream)
               readonly property var player: isStream ? null : (modelData ? modelData.player : null)
@@ -2309,81 +2308,278 @@ BarWidget {
               readonly property string appIcon: isStream
                 ? root.resolveAppIcon(modelData.desktopEntry, modelData.name)
                 : root.appIconSource(player)
-              readonly property real iconExtent: Math.max(16, Math.min(Style.space(28), Math.floor(sourceGrid.cardWidth * 0.62)))
+              readonly property var streamNode: {
+                var _ps = mediaService ? mediaService.playbackStreams : []
+                if (!mediaService || typeof mediaService.streamNodeForSource !== "function") return null
+                return mediaService.streamNodeForSource(isStream, player, isStream ? modelData.streamId : -1)
+              }
+              readonly property bool hasRowVolume: Boolean(streamNode && streamNode.audio)
+              readonly property real rowVolume: hasRowVolume ? Math.max(0, Math.min(1, streamNode.audio.volume)) : 1.0
+              readonly property bool rowMuted: hasRowVolume ? Boolean(streamNode.audio.muted) : false
+              readonly property bool rowPlaying: isStream
+                ? (!rowMuted && hasRowVolume)
+                : Boolean(player && player.isPlaying)
+              readonly property bool canRowPause: isStream
+                ? hasRowVolume
+                : Boolean(player && (player.canTogglePlaying || player.canPlay || player.canPause || player.isPlaying))
               readonly property color iconColor: {
                 var brand = player ? MediaModel.sourceColor(player) : ""
-                if (brand && (selected || hovered)) return brand
+                if (brand && (selected || rowHovered)) return brand
                 if (selected) return Commons.Color.accent
                 var fg = root.bar ? root.bar.foreground : Commons.Color.foreground
-                return Qt.darker(fg, 1.5)
+                return Qt.darker(fg, 1.45)
               }
               readonly property string track: {
                 if (isStream) return String(modelData.title || modelData.name || "")
-                if (!player) return "Active Player"
+                if (!player) return ""
                 var t = player.trackTitle || (player.metadata && player.metadata["xesam:title"]) || ""
                 var a = player.trackArtist || (player.metadata && player.metadata["xesam:artist"]) || ""
                 if (t) return MediaModel.cleanTitle(t, a)
-                return MediaModel.sanitizeText(player.identity || "Active Player")
+                return MediaModel.sanitizeText(player.identity || "")
               }
-              property bool hovered: false
+              readonly property bool rowHovered: rowSelectMouse.containsMouse || rowVolMouse.containsMouse || rowMuteMouse.containsMouse || rowPauseMouse.containsMouse
 
-              width: sourceGrid.cardWidth
-              height: sourceGrid.cardHeight
+              width: sourceList.width
+              height: Style.space(32)
+              radius: Style.space(8)
+              color: selected
+                ? Util.alpha(Commons.Color.accent, 0.14)
+                : (rowHovered ? Util.alpha(popup.fg, 0.06) : "transparent")
+              borderSpec: Border.none()
+              Behavior on color { ColorAnimation { duration: Style.duration(140) } }
 
+              // Scroll anywhere on the row to adjust this app's volume by 5%.
+              MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.NoButton
+                onWheel: function(wheel) {
+                  if (!sourceRow.hasRowVolume || !mediaService) return
+                  var delta = wheel.angleDelta.y > 0 ? 0.05 : -0.05
+                  mediaService.adjustNodeVolume(sourceRow.streamNode, delta)
+                }
+              }
+
+              // Left clickable area: App icon + App name (selects/switches source)
+              Item {
+                id: rowInfoArea
+                anchors.left: parent.left
+                anchors.leftMargin: Style.space(6)
+                anchors.right: rowControls.left
+                anchors.rightMargin: Style.space(6)
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+
+                Row {
+                  anchors.fill: parent
+                  spacing: Style.space(7)
+
+                  Item {
+                    width: Style.space(20)
+                    height: parent.height
+
+                    Image {
+                      id: sourceRowAppIcon
+                      anchors.centerIn: parent
+                      visible: status === Image.Ready
+                      source: sourceRow.appIcon
+                      sourceSize.width: Math.round(width * Screen.devicePixelRatio)
+                      sourceSize.height: Math.round(height * Screen.devicePixelRatio)
+                      fillMode: Image.PreserveAspectFit
+                      width: Style.space(18)
+                      height: width
+
+                      layer.enabled: !sourceRow.selected
+                      layer.effect: MultiEffect {
+                        saturation: (sourceRow.selected || sourceRow.rowHovered) ? 0.0 : -1.0
+                        Behavior on saturation {
+                          NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
+                        }
+                      }
+                    }
+
+                    Text {
+                      anchors.centerIn: parent
+                      visible: sourceRowAppIcon.status !== Image.Ready
+                      text: sourceRow.icon
+                      textFormat: Text.PlainText
+                      color: sourceRow.iconColor
+                      Behavior on color { ColorAnimation { duration: Style.duration(140) } }
+                      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                      font.pixelSize: Style.font.body
+                    }
+                  }
+
+                  Text {
+                    width: Math.max(0, parent.width - Style.space(27))
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: sourceRow.name
+                    textFormat: Text.PlainText
+                    color: sourceRow.selected ? popup.fg : popup.mutedFg
+                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: sourceRow.selected
+                    elide: Text.ElideRight
+                  }
+                }
+
+                MouseArea {
+                  id: rowSelectMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: {
+                    if (root.bar) root.bar.showTooltip(root, sourceRow.name
+                      + (sourceRow.track && sourceRow.track !== sourceRow.name ? " — " + sourceRow.track : ""))
+                  }
+                  onExited: if (root.bar) root.bar.hideTooltip(root)
+                  onClicked: {
+                    if (sourceRow.isStream) {
+                      if (mediaService && typeof mediaService.selectStream === "function")
+                        mediaService.selectStream(sourceRow.modelData.streamId)
+                    } else {
+                      root.selectPlayer(sourceRow.player)
+                    }
+                  }
+                }
+              }
+
+              // Right per-app mixer controls: inline volume bar + mute + pause/play
               Row {
-                anchors.centerIn: parent
-                spacing: Style.space(10)
+                id: rowControls
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(4)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(4)
 
-                Image {
-                  id: sourceRowAppIcon
-                  visible: status === Image.Ready
-                  source: sourceRow.appIcon
-                  sourceSize.width: Math.round(width * Screen.devicePixelRatio)
-                  sourceSize.height: Math.round(height * Screen.devicePixelRatio)
-                  fillMode: Image.PreserveAspectFit
-                  width: sourceRow.iconExtent
-                  height: width
+                // Compact draggable per-app volume slider
+                Item {
+                  width: Style.space(68)
+                  height: Style.space(22)
+                  anchors.verticalCenter: parent.verticalCenter
 
-                  layer.enabled: !sourceRow.selected
-                  layer.effect: MultiEffect {
-                    saturation: (sourceRow.selected || sourceRow.hovered) ? 0.0 : -1.0
-                    Behavior on saturation {
-                      NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
+                  Rectangle {
+                    visible: sourceRow.hasRowVolume
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width
+                    height: Style.space(5)
+                    radius: height / 2
+                    color: Util.alpha(popup.fg, 0.16)
+
+                    Rectangle {
+                      height: parent.height
+                      width: parent.width * (sourceRow.rowMuted ? 0 : sourceRow.rowVolume)
+                      radius: height / 2
+                      color: sourceRow.selected ? Commons.Color.accent : Util.alpha(popup.fg, 0.7)
+                      Behavior on width {
+                        enabled: !rowVolMouse.dragging
+                        NumberAnimation { duration: Style.duration(100); easing.type: Easing.OutCubic }
+                      }
+                    }
+                  }
+
+                  MouseArea {
+                    id: rowVolMouse
+                    anchors.fill: parent
+                    enabled: sourceRow.hasRowVolume
+                    hoverEnabled: true
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    property bool dragging: false
+
+                    function applyX(px) {
+                      if (!sourceRow.hasRowVolume || !mediaService) return
+                      var v = Math.max(0, Math.min(1, px / width))
+                      mediaService.setNodeVolume(sourceRow.streamNode, v)
+                    }
+
+                    onEntered: {
+                      if (enabled && root.bar) {
+                        var pct = Math.round((sourceRow.rowMuted ? 0 : sourceRow.rowVolume) * 100)
+                        root.bar.showTooltip(root, sourceRow.name + " volume: " + pct + "%")
+                      }
+                    }
+                    onExited: {
+                      dragging = false
+                      if (root.bar) root.bar.hideTooltip(root)
+                    }
+                    onPressed: function(mouse) {
+                      dragging = true
+                      applyX(mouse.x)
+                    }
+                    onPositionChanged: function(mouse) {
+                      if (dragging) applyX(mouse.x)
+                    }
+                    onReleased: function(mouse) {
+                      dragging = false
+                      applyX(mouse.x)
                     }
                   }
                 }
 
-                Text {
-                  visible: sourceRowAppIcon.status !== Image.Ready
-                  text: sourceRow.icon
-                  textFormat: Text.PlainText
-                  color: sourceRow.iconColor
-                  Behavior on color { ColorAnimation { duration: Style.duration(140) } }
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                  font.pixelSize: Math.max(18, Math.min(Style.font.display, Math.round(sourceRow.iconExtent * 1.15)))
-                }
-              }
+                // Per-app mute toggle button
+                Rectangle {
+                  width: Style.space(24)
+                  height: width
+                  radius: width / 2
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: sourceRow.hasRowVolume && rowMuteMouse.containsMouse
+                    ? Style.hoverFillFor(popup.fg, Commons.Color.accent) : "transparent"
+                  opacity: sourceRow.hasRowVolume ? 1.0 : 0.25
 
-              MouseArea {
-                id: sourceCardMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onEntered: {
-                  sourceRow.hovered = true
-                  if (root.bar) root.bar.showTooltip(root, sourceRow.name
-                    + (sourceRow.track && sourceRow.track !== sourceRow.name ? " — " + sourceRow.track : ""))
+                  Text {
+                    anchors.centerIn: parent
+                    text: sourceRow.rowMuted ? "󰝟" : (sourceRow.rowVolume > 0.5 ? "󰕾" : (sourceRow.rowVolume > 0 ? "󰖀" : "󰕿"))
+                    textFormat: Text.PlainText
+                    color: sourceRow.rowMuted ? popup.dimFg : (rowMuteMouse.containsMouse ? Commons.Color.accent : popup.mutedFg)
+                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                    font.pixelSize: Style.font.bodySmall
+                  }
+
+                  MouseArea {
+                    id: rowMuteMouse
+                    anchors.fill: parent
+                    enabled: sourceRow.hasRowVolume
+                    hoverEnabled: true
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onEntered: if (enabled && root.bar) root.bar.showTooltip(root, (sourceRow.rowMuted ? "Unmute " : "Mute ") + sourceRow.name)
+                    onExited: if (root.bar) root.bar.hideTooltip(root)
+                    onClicked: if (mediaService) mediaService.toggleNodeMute(sourceRow.streamNode)
+                  }
                 }
-                onExited: {
-                  sourceRow.hovered = false
-                  if (root.bar) root.bar.hideTooltip(root)
-                }
-                onClicked: {
-                  if (sourceRow.isStream) {
-                    if (mediaService && typeof mediaService.selectStream === "function")
-                      mediaService.selectStream(sourceRow.modelData.streamId)
-                  } else {
-                    root.selectPlayer(sourceRow.player)
+
+                // Per-app play/pause button (MPRIS play/pause, or stream mute/unmute for non-MPRIS apps)
+                Rectangle {
+                  width: Style.space(24)
+                  height: width
+                  radius: width / 2
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: sourceRow.canRowPause && rowPauseMouse.containsMouse
+                    ? Style.hoverFillFor(popup.fg, Commons.Color.accent) : "transparent"
+                  opacity: sourceRow.canRowPause ? 1.0 : 0.25
+
+                  Text {
+                    anchors.centerIn: parent
+                    text: sourceRow.rowPlaying ? "󰏤" : "󰐊"
+                    textFormat: Text.PlainText
+                    color: rowPauseMouse.containsMouse ? Commons.Color.accent : (sourceRow.rowPlaying ? popup.fg : popup.mutedFg)
+                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                    font.pixelSize: Style.font.bodySmall
+                  }
+
+                  MouseArea {
+                    id: rowPauseMouse
+                    anchors.fill: parent
+                    enabled: sourceRow.canRowPause
+                    hoverEnabled: true
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onEntered: if (enabled && root.bar) root.bar.showTooltip(root, (sourceRow.rowPlaying ? "Pause " : "Play ") + sourceRow.name)
+                    onExited: if (root.bar) root.bar.hideTooltip(root)
+                    onClicked: {
+                      if (mediaService && typeof mediaService.toggleSourcePlayPause === "function") {
+                        mediaService.toggleSourcePlayPause(sourceRow.isStream, sourceRow.player, sourceRow.isStream ? sourceRow.modelData.streamId : -1)
+                      } else if (!sourceRow.isStream) {
+                        root.runAction("playPause", sourceRow.player)
+                      }
+                    }
                   }
                 }
               }
