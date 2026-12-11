@@ -90,9 +90,19 @@ function isPlaybackStream(node) {
     return false
   }
 
-  // 2. Filter out transient notification/alert sound effects by generic media.name
+  // 2. Filter out transient notification/alert sound effects and voice-call engines
   var mediaName = capText(String(p["media.name"] || "")).toLowerCase()
   if (mediaName.indexOf("notification") !== -1 || mediaName.indexOf("alert") !== -1 || mediaName.indexOf("message") !== -1 || mediaName.indexOf("ping") !== -1) {
+    return false
+  }
+
+  var appInfo = capText([
+    p["application.name"] || "",
+    p["application.process.binary"] || "",
+    node.name || ""
+  ].join(" ")).toLowerCase()
+  if ((appInfo.indexOf("discord") !== -1 || appInfo.indexOf("webrtc voiceengine") !== -1)
+      && role !== "music" && mediaName.indexOf("music") === -1) {
     return false
   }
 

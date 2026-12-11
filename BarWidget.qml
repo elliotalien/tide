@@ -1052,7 +1052,6 @@ BarWidget {
       "Edge": ["microsoft-edge", "microsoft-edge-stable"],
       "SoundCloud": ["soundcloud"],
       "Netflix": ["netflix"],
-      "Discord": ["discord"],
       "MPV": ["mpv", "io.mpv.Mpv"]
     }
     var extra = guesses[name] || []
